@@ -243,6 +243,7 @@ export function attachReviews(config, doc = document, {renderRating, renderSumma
     const selected=generation; requestController=new AbortController();
     busy = true; more.disabled = true; status.textContent = 'Loading reviews…';
     if(cursor===null)announce('loading');
+    if(selected!==generation)return;
     try {
       const result = await reviewsPage(subject, cursor, snapshot, fetch, {signal:requestController.signal});
       if(selected!==generation){return;}
@@ -250,20 +251,24 @@ export function attachReviews(config, doc = document, {renderRating, renderSumma
       const fragment = doc.createDocumentFragment();
       const budget = { remaining: 220 }; // 200 historical + 10 native reviews + their replies.
       for (const item of result.page.contributions) renderContribution(item, fragment, doc, budget, {renderRating});
+      if(selected!==generation)return;
       list.append(fragment);
       announce('ready',result.summary);
+      if(selected!==generation)return;
       status.textContent = '';
       const summary = line(doc, 'span', '', status, 'cr-review-summary');
       line(doc, 'span', reviewSummaryText(result.summary), summary, 'cr-review-summary-text');
       decorate(summary, renderSummary, {average:result.summary.rating.average,
         ratedCount:result.summary.rating.rated_count, contributionCount:result.summary.contribution_count,
         maxRating:5}, doc, 'cr-review-summary-visual', 'cr-review-summary--custom');
+      if(selected!==generation)return;
       cursor = result.page.next_after; snapshot = result.summary.snapshot_id;
       more.hidden = !result.page.has_more;
     } catch {
       if(selected!==generation)return;
       // A stale snapshot invalidates all previously displayed text, not just the new page.
       list.replaceChildren(); cursor = null; snapshot = null; more.hidden = true; announce('unavailable');
+      if(selected!==generation)return;
       status.textContent = 'Reviews are temporarily unavailable. Please refresh to try again.';
     } finally { if(selected===generation){busy = false; more.disabled = false;} }
   }

@@ -238,3 +238,81 @@ test('connected product mount reads document-level presentation without changing
     if(original.document===undefined)delete globalThis.document;else globalThis.document=original.document;
   }
 });
+
+for (const stage of ['rating', 'summary', 'ready', 'loading', 'unavailable']) {
+  for (const invalidation of ['refresh', 'changed']) {
+    test(`${stage} rendering invalidated by ${invalidation} cannot publish stale content or pagination`,async()=>{
+      const doc=Object.assign(new EventTarget(),presentationDocument()), requests=[], pending=[];
+      const originalFetch=globalThis.fetch;
+      const originalCustomEvent=globalThis.CustomEvent;
+      globalThis.CustomEvent ??= class extends Event {
+        constructor(type,options) { super(type,options);this.detail=options?.detail; }
+      };
+      const events=new EventTarget();
+      doc.nodes.reviews.dispatchEvent=event=>events.dispatchEvent(event);
+      const currentSummary={...summary,snapshot_id:'current',rating:{average:3,rated_count:2},contribution_count:2};
+      const replacementEnd=stage==='loading' ? 4 : 6;
+      const resultPage=(snapshot,body,next)=>({...page,snapshot_id:snapshot,
+        contributions:[{author:'Reviewer',body,rating:3,replies:[]}],has_more:!!next,next_after:next});
+      globalThis.fetch=async(url,options)=>{
+        requests.push({url,options});
+        if(requests.length<=2) return Response.json(url.includes('/summary') ? summary :
+          resultPage(summary.snapshot_id,'Warm-up review',null));
+        if(stage!=='loading' && requests.length<=4) return stage==='unavailable' ?
+          new Response('Unavailable',{status:503}) : Response.json(url.includes('/summary') ? summary :
+            resultPage(summary.snapshot_id,'Old review','old-cursor'));
+        if(requests.length<=replacementEnd) return new Promise(resolve=>pending.push({url,resolve}));
+        return Response.json(url.includes('/summary') ? currentSummary : resultPage('current','Current second page',null));
+      };
+      let controller, invalidated=false, armed=false;
+      const invalidate=()=>{
+        if(!armed || invalidated)return;
+        invalidated=true;
+        if(invalidation==='refresh') controller.refresh();
+        else doc.dispatchEvent(new CustomEvent('cartray:reviews-changed',{detail:{subjectId:summary.subject_id}}));
+      };
+      events.addEventListener('cartray:reviews-snapshot',event=>{
+        if(event.detail.state===stage)invalidate();
+      });
+      try {
+        controller=attachReviews({reviewsEnabled:true,productKey:'p',reviewSubjects:{p:summary.subject_id}},doc,{
+          renderRating:()=>{if(stage==='rating')invalidate();},
+          renderSummary:()=>{if(stage==='summary')invalidate();},
+        });
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(requests.length,2);
+        armed=true;controller.refresh();
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(invalidated,true);
+        assert.equal(requests.length,replacementEnd);
+        assert.ok(requests.slice(-2).every(({url})=>!url.includes('after=')));
+        assert.equal(doc.nodes['review-list'].children.length,0);
+        assert.equal(doc.nodes['reviews-status'].textContent,'Loading reviews…');
+        assert.equal(doc.nodes['reviews-more'].hidden,true);
+        assert.equal(doc.nodes['reviews-more'].disabled,true);
+        for(const {url,resolve} of pending) resolve(Response.json(url.includes('/summary') ? currentSummary :
+          resultPage('current','Current first page','current-cursor')));
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(doc.nodes['review-list'].children.length,1);
+        assert.match(doc.nodes['review-list'].textContent,/Current first page/);
+        assert.doesNotMatch(doc.nodes['review-list'].textContent,/Old review/);
+        assert.equal(doc.nodes['reviews-status'].textContent,'3 out of 5 · 2 ratings · 2 contributions');
+        assert.equal(doc.nodes['reviews-more'].disabled,false);
+        doc.nodes['reviews-more'].click();
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(requests.length,replacementEnd+2);
+        const url=new URL(requests.at(-1).url,'https://merchant.test');
+        assert.equal(url.searchParams.get('after'),'current-cursor');
+        assert.equal(url.searchParams.get('snapshot'),'current');
+        assert.match(doc.nodes['review-list'].textContent,/Current second page/);
+        assert.doesNotMatch(doc.nodes['review-list'].textContent,/Old review/);
+      } finally {
+        controller?.dispose();
+        for(const {resolve} of pending)resolve(Response.json({}));
+        globalThis.fetch=originalFetch;
+        if(originalCustomEvent===undefined)delete globalThis.CustomEvent;
+        else globalThis.CustomEvent=originalCustomEvent;
+      }
+    });
+  }
+}
