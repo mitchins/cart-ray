@@ -243,6 +243,7 @@ export function attachReviews(config, doc = document, {renderRating, renderSumma
     const selected=generation; requestController=new AbortController();
     busy = true; more.disabled = true; status.textContent = 'Loading reviews…';
     if(cursor===null)announce('loading');
+    if(selected!==generation)return;
     try {
       const result = await reviewsPage(subject, cursor, snapshot, fetch, {signal:requestController.signal});
       if(selected!==generation){return;}
@@ -267,6 +268,7 @@ export function attachReviews(config, doc = document, {renderRating, renderSumma
       if(selected!==generation)return;
       // A stale snapshot invalidates all previously displayed text, not just the new page.
       list.replaceChildren(); cursor = null; snapshot = null; more.hidden = true; announce('unavailable');
+      if(selected!==generation)return;
       status.textContent = 'Reviews are temporarily unavailable. Please refresh to try again.';
     } finally { if(selected===generation){busy = false; more.disabled = false;} }
   }
