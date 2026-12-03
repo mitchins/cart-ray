@@ -41,16 +41,68 @@ async function withAttemptLock(key, action) {
 }
 
 export function loadBrowserAttempt(configuration, storage) {
-  try { return JSON.parse(storage?.getItem(attemptKey(configuration)) || "null"); } catch { return null; }
+  return readBrowserAttempt(configuration, storage).attempt;
 }
 
-export function finishBrowserAttempt(configuration, storage, sessionId) {
+function readBrowserAttempt(configuration, storage) {
   const key = attemptKey(configuration);
-  const attempt = loadBrowserAttempt(configuration, storage);
-  if (attempt?.checkout?.sessionId === sessionId) {
-    try { storage.removeItem(key); } catch { /* Keep the completed record, never silently repurchase. */ }
-    attemptsFor(storage).delete(key);
+  let raw;
+  try { raw = storage?.getItem(key); } catch {
+    throw new Error("Browser checkout state could not be read. Retry when storage is available.");
   }
+  let attempt = attemptsFor(storage).get(key);
+  const durable = raw !== null && raw !== undefined;
+  if (durable) {
+    let saved;
+    try { saved = JSON.parse(raw); } catch { throw new Error("A previous checkout needs receipt recovery."); }
+    if (!saved?.payload?.checkout_request_id || !validSnapshot(saved.items) ||
+        !Number.isSafeInteger(saved.revision) || !["prepared", "submitted"].includes(saved.phase) ||
+        (saved.checkout && (!validSessionId(saved.checkout.sessionId) || typeof saved.checkout.url !== "string"))) {
+      throw new Error("A previous checkout needs receipt recovery.");
+    }
+    if (!attempt || saved.checkout || attempt.payload?.checkout_request_id !== saved.payload.checkout_request_id) attempt = saved;
+  }
+  return { attempt: attempt ?? null, durable };
+}
+
+function retireBrowserAttempt(configuration, storage, sessionId, requestId) {
+  const key = attemptKey(configuration);
+  try {
+    const attempt = loadBrowserAttempt(configuration, storage);
+    if (attempt?.checkout?.sessionId !== sessionId ||
+        (requestId && attempt.payload.checkout_request_id !== requestId)) return false;
+    storage?.removeItem(key);
+    if (storage && storage.getItem(key) !== null) return false;
+    attemptsFor(storage).delete(key);
+    return true;
+  } catch { return false; }
+}
+
+export async function finishBrowserAttempt(configuration, storage, sessionId) {
+  try {
+    return await withAttemptLock(attemptKey(configuration), () => retireBrowserAttempt(configuration, storage, sessionId));
+  } catch { return false; } // Receipt recovery must not depend on optional browser coordination.
+}
+
+async function reconcileKnownCheckout(configuration, storage, attempt, fetchImpl) {
+  const sessionId = attempt?.checkout?.sessionId;
+  if (!validSessionId(sessionId)) return null;
+  const result = await checkoutStatusDetails(configuration, sessionId, fetchImpl);
+  if (result?.state === "expired") {
+    retireBrowserAttempt(configuration, storage, sessionId, attempt.payload.checkout_request_id);
+    consumePendingCheckout(storage, sessionId);
+  }
+  return { ...result, state: result?.state ?? null, sessionId, requestId: attempt.payload.checkout_request_id };
+}
+
+export async function reconcileBrowserAttempt(configuration, storage, fetchImpl = fetch) {
+  return withAttemptLock(attemptKey(configuration), () =>
+    reconcileKnownCheckout(configuration, storage, loadBrowserAttempt(configuration, storage), fetchImpl));
+}
+
+export function checkoutRecoveryPath(pathname, checkout) {
+  const path = "/" + pathname.replace(/^\/+/, "");
+  return `${path}?checkout=complete&session_id=${encodeURIComponent(checkout.sessionId)}`;
 }
 
 export async function exchangeBrowserHandover(configuration, storage, sessionId, fetchImpl = fetch) {
@@ -196,17 +248,11 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
   const submittedCart = new Map(cart);
   const submittedRevision = revision;
   return withAttemptLock(key, async () => {
-    let attempt = volatileAttempts.get(key);
-    let raw;
-    try { raw = storage?.getItem(key); } catch { /* Explicit receipt-only choice is required below. */ }
-    if (raw) {
-      let saved;
-      try { saved = JSON.parse(raw); } catch { throw new Error("A previous checkout needs receipt recovery."); }
-      if (!attempt || saved?.checkout || attempt.payload?.checkout_request_id !== saved?.payload?.checkout_request_id) attempt = saved;
-      if (!attempt?.payload?.checkout_request_id || !validSnapshot(attempt.items) ||
-          !Number.isSafeInteger(attempt.revision) || !["prepared", "submitted"].includes(attempt.phase)) {
-        throw new Error("A previous checkout needs receipt recovery.");
-      }
+    let { attempt, durable } = readBrowserAttempt(configuration, storage);
+    if (attempt?.checkout) {
+      const status = await reconcileKnownCheckout(configuration, storage, attempt, fetchImpl);
+      if (status.state === "confirmed" || status.state === "expired") return status;
+      if (status.state !== "pending") throw new Error("Checkout status is unknown. Check again before resuming payment.");
     }
     if (attempt && (attempt.catalogueVersion !== catalogueVersion || attempt.revision !== submittedRevision ||
         !snapshotsEqual(attempt.items, cartSnapshot(submittedCart)))) {
@@ -235,7 +281,7 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       volatileAttempts.set(key, attempt);
     }
     if (attempt.phase === "prepared") {
-      try { saveReadback(storage, key, attempt); } catch {
+      try { saveReadback(storage, key, attempt); durable = true; } catch {
         if (!receiptOnly) {
           const error = new Error("Browser access cannot be saved. Continue with receipt-only checkout?");
           error.receiptOnlyAvailable = true;
@@ -243,10 +289,11 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
         }
         delete attempt.payload.browser_challenge;
         delete attempt.verifier;
+        durable = false;
       }
       attempt.phase = "submitted";
       // A failed pre-POST write is not an ambiguous purchase. No request has been sent yet.
-      if (attempt.verifier) {
+      if (durable || attempt.verifier) {
         try { saveReadback(storage, key, attempt); } catch (error) {
           attempt.phase = "prepared";
           error.receiptOnlyAvailable = true;
@@ -271,7 +318,7 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       saveReadback(storage, handoverKey(configuration, checkout.sessionId),
         { sessionId: checkout.sessionId, verifier: attempt.verifier, proof: checkout.proof });
     }
-    if (attempt.verifier) saveReadback(storage, key, attempt);
+    if (durable || attempt.verifier) saveReadback(storage, key, attempt);
     storePendingCheckout(storage, checkout, catalogueVersion, submittedCart, submittedRevision);
     return checkout;
   });
@@ -327,7 +374,7 @@ export async function processCheckoutReturn({ configuration, sessionId, storage,
   const result = await poll(configuration, sessionId);
   const state = typeof result === "string" ? result : result?.state ?? null;
   if (state !== "confirmed") {
-    if (state === "expired") finishBrowserAttempt(configuration, storage, sessionId);
+    if (state === "expired") await finishBrowserAttempt(configuration, storage, sessionId);
     return { state, cleared: false };
   }
   const current = loadPersistedCart(storage, catalogue);
@@ -338,7 +385,7 @@ export async function processCheckoutReturn({ configuration, sessionId, storage,
     try { storage?.removeItem(CART_STORAGE_KEY); } catch { /* storage is optional */ }
   }
   consumePendingCheckout(storage, sessionId);
-  finishBrowserAttempt(configuration, storage, sessionId);
+  await finishBrowserAttempt(configuration, storage, sessionId);
   const receipt = verifiedReceipt(result?.receipt);
   const accessPath = await exchangeBrowserHandover(configuration, storage, sessionId, fetchImpl);
   return { state, cleared, ...(receipt ? { receipt } : {}), ...(accessPath ? { accessPath } : {}) };
@@ -589,10 +636,14 @@ async function boot() {
         });
       try {
         const checkout = await submit(false);
-        window.location.assign(checkout.url);
+        window.location.assign(checkout.state ? checkoutRecoveryPath(window.location.pathname, checkout) : checkout.url);
       } catch (error) {
         if (error.receiptOnlyAvailable && window.confirm('Browser access cannot be saved. Continue with receipt-only checkout?')) {
-          try { window.location.assign((await submit(true)).url); return; } catch { /* Retain this attempt. */ }
+          try {
+            const checkout = await submit(true);
+            window.location.assign(checkout.state ? checkoutRecoveryPath(window.location.pathname, checkout) : checkout.url);
+            return;
+          } catch { /* Retain this attempt. */ }
         }
         checkoutLocked = false;
         status.textContent = "Checkout is currently unavailable.";

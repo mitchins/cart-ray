@@ -93,6 +93,85 @@ test('native browser handover survives return reload, retains changed cart and u
   adapter=await createAdapter(presentation);
   assert.equal((await adapter.returnState()).accessPath,accessPath);assert.deepEqual(exchanges[0],exchanges[1]);
 });
+test('actual pre-upgrade GEL retry persists a legacy session, confirms, reloads, and permits an editable second cart',async()=>{
+  const {storage}=setup();
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+  const requestId='checkout_'+'c'.repeat(32);
+  const snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+  storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));
+  storage.setItem('cartray.checkout-attempt.v1',JSON.stringify({...snapshot,requestId,permission:true,wordingVersion:'review-invitation-v2'}));
+  const posts=[];
+  globalThis.fetch=async(url,request)=>{
+    if(String(url).endsWith('/catalogue'))return {ok:true,json:async()=>catalogue};
+    if(String(url).includes('/checkout-status?'))return {ok:true,json:async()=>({state:'confirmed',receipt:{
+      currency:'aud',items:[{product_key:'ACORN-KIT',quantity:1,unit_amount_minor:2400}]}})};
+    assert.ok(String(url).endsWith('/checkout'),'legacy attempt must not exchange a browser proof');
+    posts.push(JSON.parse(request.body));
+    return {ok:true,json:async()=>({session_id:'cs_test_legacy',checkout_url:'https://checkout.stripe.com/legacy'})};
+  };
+  let adapter=await createAdapter(presentation);await adapter.checkout();
+  const saved=JSON.parse(storage.getItem(key));
+  assert.equal(saved.phase,'submitted');assert.equal(saved.checkout.sessionId,'cs_test_legacy');
+  assert.equal(saved.verifier,undefined);assert.equal(saved.checkout.proof,undefined);
+  assert.equal(saved.payload.browser_challenge,undefined);assert.equal(posts[0].checkout_request_id,requestId);
+  assert.equal(posts[0].review_invitation_wording_version,'review-invitation-v2');
+  location.search='?checkout=complete&session_id=cs_test_legacy';
+  adapter=await createAdapter(presentation);const returned=await adapter.returnState();
+  assert.equal(returned.state,'confirmed');assert.equal(returned.accessPath,undefined);
+  assert.equal(adapter.attemptPending,false);assert.equal(storage.getItem(key),null);
+  assert.equal(storage.getItem('cartray.checkout-attempt.v1'),null);
+  location.search='';location.pathname='/cart/';adapter=await createAdapter(presentation);
+  assert.equal(adapter.add('ACORN-KIT'),true);assert.equal(adapter.quantity('ACORN-KIT',2),true);
+  await adapter.checkout();assert.equal(posts.length,2);assert.notEqual(posts[1].checkout_request_id,requestId);
+  assert.equal(posts[1].items[0].quantity,2);assert.match(posts[1].browser_challenge,/^[A-Za-z0-9_-]{43}$/);
+});
+test('cancelled pending or unknown checkout cannot replace a purchase; authoritative expiry unlocks on reload',async()=>{
+  for(const initialState of ['pending',null]){
+    const {storage}=setup();
+    const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+    let state=initialState;const posts=[];
+    globalThis.fetch=async(url,request)=>{
+      if(String(url).endsWith('/catalogue'))return {ok:true,json:async()=>catalogue};
+      if(String(url).includes('/checkout-status?'))return state?{ok:true,json:async()=>({state})}:{ok:false,status:503};
+      assert.ok(String(url).endsWith('/checkout'));posts.push(JSON.parse(request.body));
+      return {ok:true,json:async()=>({session_id:'cs_test_cancel',checkout_url:'https://checkout.stripe.com/cancel'})};
+    };
+    let adapter=await createAdapter(presentation);adapter.add('ACORN-KIT');await adapter.checkout();
+    const bytes=storage.getItem(key);
+    location.search='?checkout=cancelled';adapter=await createAdapter(presentation);
+    assert.equal((await adapter.returnState()).state,'cancelled');
+    assert.equal(adapter.attemptPending,true);assert.equal(adapter.add('ACORN-KIT'),false);
+    if(initialState==='pending')assert.equal(await adapter.checkout(),'https://checkout.stripe.com/cancel');
+    else await assert.rejects(adapter.checkout(),/status is unknown/);
+    assert.equal(posts.length,1);assert.equal(storage.getItem(key),bytes);
+    // Status can change after cancellation; reload must retire the exact expired session, not reuse its URL.
+    state='expired';adapter=await createAdapter(presentation);
+    assert.equal((await adapter.returnState()).state,'expired');assert.equal(adapter.attemptPending,false);
+    assert.equal(storage.getItem(key),null);assert.equal(adapter.quantity('ACORN-KIT',2),true);
+    location.search='';location.pathname='/cart/';adapter=await createAdapter(presentation);
+    assert.equal(adapter.add('ACORN-KIT'),true);assert.equal(posts.length,1);
+    await adapter.checkout();assert.equal(posts.length,2);
+    assert.notEqual(posts[0].checkout_request_id,posts[1].checkout_request_id);
+  }
+});
+test('known confirmed checkout recovers a receipt instead of a cached Stripe redirect, including after cancellation',async()=>{
+  const {storage}=setup();let confirmed=false,posts=0;
+  globalThis.fetch=async(url,request)=>{
+    if(String(url).endsWith('/catalogue'))return {ok:true,json:async()=>catalogue};
+    if(String(url).includes('/checkout-status?'))return {ok:true,json:async()=>({state:confirmed?'confirmed':'pending',
+      ...(confirmed?{receipt:{currency:'aud',items:[{product_key:'ACORN-KIT',quantity:1,unit_amount_minor:2400}]}}:{})})};
+    posts++;assert.equal(request.method,'POST');
+    return {ok:true,json:async()=>({session_id:'cs_test_confirmed_cancel',checkout_url:'https://checkout.stripe.com/old'})};
+  };
+  let adapter=await createAdapter(presentation);adapter.add('ACORN-KIT');await adapter.checkout();confirmed=true;
+  location.pathname='/cart/';adapter=await createAdapter(presentation);
+  assert.equal(await adapter.checkout(),'/cart/?checkout=complete&session_id=cs_test_confirmed_cancel');
+  assert.equal(posts,1);
+  location.search='?checkout=cancelled';adapter=await createAdapter(presentation);
+  const recovered=await adapter.returnState();assert.equal(recovered.state,'confirmed');assert.equal(recovered.receipt.items[0].quantity,1);
+  assert.equal(adapter.attemptPending,false);assert.equal(adapter.count(),0);assert.equal(posts,1);
+  assert.equal(storage.getItem('cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl)),null);
+});
 test.after(async()=>{await rm(dir,{recursive:true,force:true});delete globalThis.window;delete globalThis.fetch;delete globalThis.location;delete globalThis.history;});
 test('lost response retries the original request and keeps cart and permission fixed',async()=>{
   const {storage}=setup();const adapter=await createAdapter(presentation);adapter.add('ACORN-KIT');adapter.setPermission(true);

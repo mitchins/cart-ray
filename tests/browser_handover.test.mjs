@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCheckoutAndStorePending, exchangeBrowserHandover, loadBrowserAttempt,
-  persistCart, processCheckoutReturn } from '../storefront/app.js';
+  persistCart, processCheckoutReturn, reconcileBrowserAttempt } from '../storefront/app.js';
 
 const configuration = { checkoutEnabled: true, apiBaseUrl: 'https://native.test/cartray' };
 const catalogue = { version: 'test-v1', products: [{product_key:'A', max_quantity:5}] };
@@ -43,7 +43,10 @@ test('32-byte verifier and exact frozen payload are persisted and read back befo
 
 test('ambiguous POST, refresh, parallel retries, and changed permission keep one exact attempt',async()=>{
   const storage=storageFixture();const bodies=[];
-  const fetchImpl=async(_url,request)=>{bodies.push(request.body);if(bodies.length===1)throw Error('lost POST response');return response();};
+  const fetchImpl=async(_url,request)=>{
+    if(request?.method!=='POST')return response({state:'pending'});
+    bodies.push(request.body);if(bodies.length===1)throw Error('lost POST response');return response();
+  };
   await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})));
   const reloaded=await import(`../storefront/app.js?reload=${crypto.randomUUID()}`);
   const retries=await Promise.all([
@@ -73,7 +76,10 @@ test('post-POST storage failure blocks navigation and never downgrades or automa
   const storage=storageFixture();const setItem=storage.setItem;
   let posts=0,fail=true;
   storage.setItem=(key,value)=>{if(key===handoverKey&&fail)throw Error('full');setItem(key,value);};
-  const opts=options(storage,{fetchImpl:async()=>{posts++;return response();}});
+  const opts=options(storage,{fetchImpl:async(_url,request)=>{
+    if(request?.method!=='POST')return response({state:'pending'});
+    posts++;return response();
+  }});
   await assert.rejects(createCheckoutAndStorePending(opts),error=>!error.receiptOnlyAvailable);
   assert.equal(posts,1);assert.equal(storage.getItem(handoverKey),null);
   await assert.rejects(createCheckoutAndStorePending({...opts,receiptOnly:true}));assert.equal(posts,1);
@@ -126,4 +132,81 @@ test('corrupted or lost pre-POST verifier cannot silently create a new attempt',
   const attempt=JSON.parse(storage.getItem(attemptKey));attempt.verifier='A'.repeat(43);storage.setItem(attemptKey,JSON.stringify(attempt));
   const reloaded=await import(`../storefront/app.js?corrupt=${crypto.randomUUID()}`);
   await assert.rejects(reloaded.createCheckoutAndStorePending(options(storage,{fetchImpl:()=>assert.fail('must not POST')})),/corrupt/);
+});
+
+test('fresh-module unreadable submitted attempt is not absent: no writes or POST, then same-ID recovery',async()=>{
+  const storage=storageFixture();let original;
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async(_url,request)=>{
+    original=request.body;throw Error('lost response');
+  }})));
+  const bytes=storage.getItem(attemptKey);
+  const reloaded=await import(`../storefront/app.js?unreadable=${crypto.randomUUID()}`);
+  const getItem=storage.getItem,setItem=storage.setItem;let failRead=true,writes=0,posts=0;
+  storage.getItem=key=>{if(failRead){failRead=false;throw Error('transient read failure');}return getItem(key);};
+  storage.setItem=(key,value)=>{writes++;return setItem(key,value);};
+  const opts=options(storage,{requestId:'checkout_new_after_refresh',fetchImpl:async(_url,request)=>{
+    posts++;assert.equal(request.body,original);return response();
+  }});
+  await assert.rejects(reloaded.createCheckoutAndStorePending({...opts,receiptOnly:true}),/could not be read/);
+  assert.equal(posts,0);assert.equal(writes,0);assert.equal(storage.getItem(attemptKey),bytes);
+  await reloaded.createCheckoutAndStorePending(opts);
+  assert.equal(posts,1);assert.equal(loadBrowserAttempt(configuration,storage).payload.checkout_request_id,'checkout_native');
+});
+
+test('legacy receipt-only attempt persists its submitted phase and returned session without a retroactive grant',async()=>{
+  const storage=storageFixture();let posts=0;
+  const fetchImpl=async(_url,request)=>{
+    if(request?.method!=='POST')return response({state:'pending'});
+    posts++;assert.equal(JSON.parse(request.body).browser_challenge,undefined);
+    assert.equal(loadBrowserAttempt(configuration,storage).phase,'submitted');
+    return response({...result,browser_proof:undefined});
+  };
+  await createCheckoutAndStorePending(options(storage,{legacyAttempt:true,fetchImpl}));
+  const saved=JSON.parse(storage.getItem(attemptKey));
+  assert.equal(saved.checkout.sessionId,result.session_id);assert.equal(saved.verifier,undefined);
+  assert.equal(saved.payload.browser_challenge,undefined);assert.equal(saved.checkout.proof,undefined);
+  assert.equal(storage.getItem(handoverKey),null);
+  const reloaded=await import(`../storefront/app.js?legacy=${crypto.randomUUID()}`);
+  await reloaded.createCheckoutAndStorePending(options(storage,{requestId:'checkout_new',fetchImpl}));
+  assert.equal(posts,1);
+});
+
+test('known sessions resume only while pending; confirmed recover receipts; unknown never POSTs or retires',async()=>{
+  for(const state of ['pending','confirmed',null]){
+    const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+    const bytes=storage.getItem(attemptKey);let posts=0;
+    const fetchImpl=async(url,request)=>{
+      if(request?.method==='POST'){posts++;assert.fail('must not replace a known session');}
+      assert.match(url,/checkout-status\?session_id=cs_test_native$/);
+      return state?response({state}):{ok:false,status:503};
+    };
+    if(state===null){
+      await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})),/status is unknown/);
+      assert.equal(storage.getItem(attemptKey),bytes);
+    }else{
+      const checkout=await createCheckoutAndStorePending(options(storage,{fetchImpl}));
+      if(state==='pending')assert.equal(checkout.url,result.checkout_url);
+      else{assert.equal(checkout.state,'confirmed');assert.equal(checkout.sessionId,result.session_id);assert.equal(checkout.url,undefined);}
+    }
+    assert.equal(posts,0);assert.ok(storage.getItem(attemptKey));
+  }
+});
+
+test('only matching authoritative expiry retires a known attempt and permits a later explicit new purchase',async()=>{
+  const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  let posts=0;
+  const expired=await createCheckoutAndStorePending(options(storage,{fetchImpl:async(_url,request)=>{
+    assert.notEqual(request?.method,'POST');return response({state:'expired'});
+  }}));
+  assert.equal(expired.state,'expired');assert.equal(storage.getItem(attemptKey),null);
+  await createCheckoutAndStorePending(options(storage,{requestId:'checkout_second',revision:2,fetchImpl:async(_url,request)=>{
+    posts++;assert.equal(JSON.parse(request.body).checkout_request_id,'checkout_second');return response();
+  }}));
+  assert.equal(posts,1);
+  const newer=JSON.parse(storage.getItem(attemptKey));newer.checkout.sessionId='cs_test_newer';
+  const newerBytes=JSON.stringify(newer);
+  await reconcileBrowserAttempt(configuration,storage,async()=>{
+    storage.setItem(attemptKey,newerBytes);return response({state:'expired'});
+  });
+  assert.equal(storage.getItem(attemptKey),newerBytes);
 });
