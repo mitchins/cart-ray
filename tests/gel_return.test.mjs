@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
-import {confirmedCheckoutView} from '../storefront/app.js';
+import {confirmedCheckoutView,orderReferenceElement} from '../storefront/app.js';
 
 // Isolate the shared return renderer without booting catalogue, cart or review flows.
 const source=await readFile(new URL('../examples/gel-theme-pack/src/app.mjs',import.meta.url),'utf8');
@@ -73,7 +73,7 @@ test('native presenters show a confirmed order reference only as text',async()=>
   const bare=await readFile(new URL('../storefront/app.js',import.meta.url),'utf8');
   const block=bare.slice(bare.indexOf('      if (view.orderReference)'),bare.indexOf('      if (view.purchasedItems)'));
   const inserted=[];
-  vm.runInNewContext(block,{view:{orderReference:reference},status:{after:node=>inserted.push(node)},
+  vm.runInNewContext(block,{view:{orderReference:reference},orderReferenceElement,status:{after:node=>inserted.push(node)},
     document:{createElement(tag){return {tag};}}});
   assert.equal(inserted.length,1);
   assert.equal(inserted[0].textContent,'Order reference: '+reference);

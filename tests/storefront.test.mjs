@@ -16,6 +16,7 @@ import {
   loadPendingCheckout,
   loadPersistedCart,
   matchingPendingCheckout,
+  orderReferenceElement,
   persistCart,
   pollCheckoutStatus,
   pollCheckoutDetails,
@@ -114,6 +115,21 @@ test("order reference comes only from a confirmed allowlisted receipt, never che
   assert.equal(confirmedCheckoutView(false, confirmedReceipt).orderReference, undefined);
   for (const value of ["<img src=x>", "customer@example.test", reference + "\n", 42, null]) {
     assert.equal(confirmedCheckoutView(false, {...confirmedReceipt, order_reference: value}).orderReference, undefined);
+  }
+});
+
+test("order reference element accepts only an actual server reference and never parses markup", () => {
+  const reference = "cr_" + "b".repeat(32);
+  const tags = [];
+  const document = {createElement(tag) { tags.push(tag); return {}; }};
+  const element = orderReferenceElement(reference, document);
+  assert.deepEqual(tags, ["p"]);
+  assert.equal(element.className, "cr-confirmation-reference");
+  assert.equal(element.textContent, "Order reference: " + reference);
+  assert.equal(element.innerHTML, undefined);
+  const rejectDocument = {createElement() { throw new Error("Invalid references must not create markup"); }};
+  for (const value of [undefined, null, 42, "", "<img src=x onerror=alert(1)>", reference + "\n"]) {
+    assert.equal(orderReferenceElement(value, rejectDocument), null);
   }
 });
 

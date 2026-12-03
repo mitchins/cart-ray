@@ -258,6 +258,18 @@ function validSessionId(value) {
 }
 
 // Receipts originate only in the status response, never a pending snapshot or current catalogue/cart.
+function validOrderReference(value) {
+  return typeof value === "string" && value.length === 35 && /^cr_[a-f0-9]{32}$/.test(value);
+}
+
+export function orderReferenceElement(value, ownerDocument) {
+  if (!validOrderReference(value)) return null;
+  const reference = ownerDocument.createElement("p");
+  reference.className = "cr-confirmation-reference";
+  reference.textContent = `Order reference: ${value}`;
+  return reference;
+}
+
 function verifiedReceipt(value) {
   if (!value || !/^[A-Za-z]{3}$/.test(value.currency) || !Array.isArray(value.items) || !value.items.length) return null;
   const keys = new Set();
@@ -269,9 +281,7 @@ function verifiedReceipt(value) {
     keys.add(item.product_key);
     items.push({ product_key: item.product_key, quantity: item.quantity, unit_amount_minor: item.unit_amount_minor });
   }
-  const reference = typeof value.order_reference === "string" && value.order_reference.length === 35 &&
-    /^cr_[a-f0-9]{32}$/.test(value.order_reference)
-    ? value.order_reference : null;
+  const reference = validOrderReference(value.order_reference) ? value.order_reference : null;
   return { currency: value.currency, items, ...(reference ? { order_reference: reference } : {}) };
 }
 
@@ -462,10 +472,7 @@ async function boot() {
       continueShopping.hidden = false;
       status.textContent = view.message;
       if (view.orderReference) {
-        const reference = document.createElement("p");
-        reference.className = "cr-confirmation-reference";
-        reference.textContent = `Order reference: ${view.orderReference}`;
-        status.after(reference);
+        status.after(orderReferenceElement(view.orderReference, document));
       }
       if (view.purchasedItems) {
         const receipt = document.createElement("ul");
