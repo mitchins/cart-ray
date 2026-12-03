@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from cloud import CloudError, stripe
-from merchant_inputs import STOREFRONT_CONFIG_PREFIX, tree_hash
+from merchant_inputs import STOREFRONT_CONFIG_PREFIX
 from post_purchase_operator import OFF, SETTLE_SECONDS
 from topology import graph, secret_bindings
 
@@ -33,6 +33,8 @@ RUNNER = Path(__file__).with_name('first_send_runner.mjs')
 HANDLER_FILENAME = 'post-purchase.mjs'
 PURCHASED_ITEM = 'Purchased item'
 RECEIPT_DIRECTORY = 'first-send-receipts'
+SNAPSHOT_MAX_ENTRIES = 10000
+SNAPSHOT_MAX_BYTES = 200_000_000
 
 # Comparison-only copies of the four native mutation shapes; execution remains in core helpers.
 NATIVE_MUTATIONS = (
@@ -118,6 +120,7 @@ def open_receipt(installation_directory, name):
             os.mkdir(RECEIPT_DIRECTORY, 0o700, dir_fd=base)
         except FileExistsError:
             pass
+        os.fsync(base)
         root = os.open(RECEIPT_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
         try:
             private_directory(root)
@@ -249,32 +252,70 @@ def snapshot_path(installation):
     return path
 
 
-def snapshot_bytes(root):
-    paths = sorted(root.rglob('*'))
-    if len(paths) > 10000:
+def snapshot_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def snapshot_file(fd, expected, budget):
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or snapshot_identity(opened) != snapshot_identity(expected):
+        raise ValueError('retained snapshot file changed while opening')
+    if opened.st_size > SNAPSHOT_MAX_BYTES - budget['bytes']:
+        raise ValueError('retained snapshot exceeds the bounded byte count')
+    chunks, remaining = [], opened.st_size + 1
+    while remaining:
+        chunk = os.read(fd, min(remaining, 1048576))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    raw = b''.join(chunks)
+    if len(raw) != opened.st_size or snapshot_identity(os.fstat(fd)) != snapshot_identity(opened):
+        raise ValueError('retained snapshot file changed while reading')
+    budget['bytes'] += len(raw)
+    return raw
+
+
+def snapshot_entries(directory, relative, budget):
+    names = sorted(os.listdir(directory))
+    budget['entries'] += len(names)
+    if budget['entries'] > SNAPSHOT_MAX_ENTRIES:
         raise ValueError('retained snapshot exceeds the bounded file count')
+    for name in names:
+        if name.startswith('.'):
+            raise ValueError('retained snapshot contains hidden paths')
+        expected = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        is_directory = stat.S_ISDIR(expected.st_mode)
+        if not is_directory and not stat.S_ISREG(expected.st_mode):
+            raise ValueError('retained snapshot contains a symlink or special file')
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if is_directory else os.O_NONBLOCK)
+        fd = os.open(name, flags, dir_fd=directory)
+        try:
+            path = relative / name
+            if is_directory:
+                if snapshot_identity(os.fstat(fd)) != snapshot_identity(expected):
+                    raise ValueError('retained snapshot directory changed while opening')
+                yield from snapshot_entries(fd, path, budget)
+            else:
+                yield path, snapshot_file(fd, expected, budget)
+        finally:
+            os.close(fd)
+
+
+def snapshot_bytes(root):
     captured = {}
-    total = 0
+    fd = directory_fd(root)
 
     def entries():
-        nonlocal total
-        for path in paths:
-            info = path.lstat()
-            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-                raise ValueError('retained snapshot contains a symlink or special file')
-            relative = path.relative_to(root)
-            if any(part.startswith('.') for part in relative.parts):
-                raise ValueError('retained snapshot contains hidden paths')
-            if stat.S_ISREG(info.st_mode):
-                total += info.st_size
-                if total > 200_000_000:
-                    raise ValueError('retained snapshot exceeds the bounded byte count')
-                raw = path.read_bytes()
-                if str(relative) in ('commerce/catalogue.csv', 'storefront/storefront-config.js',
-                                     'storefront/site-config.js'):
-                    captured[str(relative)] = raw
-                yield relative, raw
-    return fingerprint_entries(entries()), captured
+        for relative, raw in snapshot_entries(fd, Path(), {'entries': 0, 'bytes': 0}):
+            if str(relative) in ('commerce/catalogue.csv', 'storefront/storefront-config.js',
+                                 'storefront/site-config.js'):
+                captured[str(relative)] = raw
+            yield relative, raw
+    try:
+        return fingerprint_entries(entries()), captured
+    finally:
+        os.close(fd)
 
 
 def configured_json(raw, prefix):
@@ -295,7 +336,7 @@ def retained_titles(installation, build, previous=None):
             or inventory_pin != build_pin or inventory_pin != installation.config.get('merchant_inputs_sha256')):
         raise ValueError('retained merchant snapshot pins disagree')
     captured_hash, captured = snapshot_bytes(root)
-    if captured_hash != inventory_pin or tree_hash(root) != inventory_pin:
+    if captured_hash != inventory_pin:
         raise ValueError('retained merchant snapshot bytes differ from the approved pins')
     if previous is not None:
         if previous['sha256'] != inventory_pin:

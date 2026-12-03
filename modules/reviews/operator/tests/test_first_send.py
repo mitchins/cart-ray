@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import first_send as subject
 import operate
 import pytest
+from merchant_inputs import tree_hash
 from test_post_purchase_operator import ACCOUNT, deployed  # noqa: F401
 
 from cartray.canonical import CanonicalItem, items_digest, projection_metadata
@@ -822,6 +823,146 @@ def test_positive_journal_is_exclusive_private_and_inside_fixed_root(case):
     assert stat.S_IMODE(case.receipt_path.stat().st_mode) == 0o600
 
 
+def test_new_receipt_parent_is_synced_before_provider_attempt(case, monkeypatch):
+    synced = []
+    fsync = os.fsync
+    base = case.installation.directory.stat()
+
+    def observe(fd):
+        fsync(fd)
+        info = os.fstat(fd)
+        synced.append((info.st_dev, info.st_ino))
+
+    runner = case.runner
+
+    def checked_runner(payload):
+        if payload['phase'] == 'send':
+            root = case.receipt_path.parent.stat()
+            assert (base.st_dev, base.st_ino) in synced
+            assert (root.st_dev, root.st_ino) in synced
+            assert synced.index((base.st_dev, base.st_ino)) < synced.index((root.st_dev, root.st_ino))
+        return runner(payload)
+
+    monkeypatch.setattr(subject.os, 'fsync', observe)
+    assert subject.first_send_order(case.installation, ORDER, ORDER,
+        case.receipt_path.name, runner=checked_runner)['provider_accepted']
+
+
+def test_receipt_parent_sync_failure_stops_before_any_api(case, monkeypatch):
+    def fail(_fd):
+        raise OSError('parent sync failed')
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail('parent sync failure must stop before API calls')
+
+    monkeypatch.setattr(subject.os, 'fsync', fail)
+    monkeypatch.setattr(case.api, 'request', forbidden)
+    with pytest.raises(OSError, match='parent sync failed'):
+        execute(case)
+    assert not case.phases
+    assert not case.stripe_calls
+    assert not case.writes
+
+
+def test_descriptor_snapshot_preserves_native_fingerprint_order_and_capture(tmp_path, monkeypatch):
+    for name in ('a/z', 'a-b', 'a.txt', 'commerce/catalogue.csv',
+                 'storefront/site-config.js', 'storefront/storefront-config.js'):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+    expected = tree_hash(tmp_path)
+
+    def forbidden(_path):
+        pytest.fail('snapshot must not reopen paths for reads or a second tree hash')
+
+    monkeypatch.setattr(subject.Path, 'read_bytes', forbidden)
+    checksum, captured = subject.snapshot_bytes(tmp_path)
+    assert checksum == expected
+    assert set(captured) == {'commerce/catalogue.csv', 'storefront/site-config.js',
+                             'storefront/storefront-config.js'}
+    assert captured['commerce/catalogue.csv'] == b'commerce/catalogue.csv'
+
+
+@pytest.mark.parametrize('swap', ['file_symlink', 'file_replacement', 'directory_symlink',
+                                'directory_replacement', 'file_fifo'])
+def test_snapshot_open_races_stop_before_claim_or_provider(case, monkeypatch, swap):
+    root = subject.Path(case.installation.config['merchant_inputs'])
+    target = root / ('commerce' if swap.startswith('directory') else 'commerce/catalogue.csv')
+    original_open = os.open
+    swapped = False
+
+    def replace(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if not swapped and dir_fd is not None and path == target.name:
+            swapped = True
+            retained = target.with_name(target.name + '-retained')
+            target.rename(retained)
+            if swap.endswith('symlink'):
+                target.symlink_to(retained, target_is_directory=swap.startswith('directory'))
+            elif swap == 'file_fifo':
+                os.mkfifo(target)
+            elif swap == 'directory_replacement':
+                target.mkdir()
+            else:
+                target.write_bytes(retained.read_bytes())
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(subject.os, 'open', replace)
+    assert execute(case)['status'] == 'HOLD'
+    assert swapped
+    assert not case.phases
+    assert not case.stripe_calls
+    assert not case.writes
+
+
+def test_snapshot_opened_oversize_file_rejected_without_read(tmp_path, monkeypatch):
+    path = tmp_path / 'large'
+    with path.open('wb') as stream:
+        stream.truncate(subject.SNAPSHOT_MAX_BYTES + 1)
+
+    def forbidden(*_args):
+        pytest.fail('oversize opened file must not be read')
+
+    monkeypatch.setattr(subject.os, 'read', forbidden)
+    with pytest.raises(ValueError, match='bounded byte count'):
+        subject.snapshot_bytes(tmp_path)
+
+
+def test_snapshot_mutation_during_descriptor_read_is_rejected(tmp_path, monkeypatch):
+    path = tmp_path / 'mutable'
+    path.write_bytes(b'approved')
+    original_read = os.read
+    changed = False
+
+    def mutate(fd, count):
+        nonlocal changed
+        raw = original_read(fd, count)
+        if not changed:
+            changed = True
+            path.write_bytes(b'replaced bytes')
+        return raw
+
+    monkeypatch.setattr(subject.os, 'read', mutate)
+    with pytest.raises(ValueError, match='changed while reading'):
+        subject.snapshot_bytes(tmp_path)
+
+
+@pytest.mark.parametrize('kind', ['hidden', 'symlink', 'special', 'entries', 'bytes'])
+def test_snapshot_descriptor_walk_rejects_unsafe_or_unbounded_entries(tmp_path, monkeypatch, kind):
+    if kind == 'hidden':
+        (tmp_path / '.hidden').mkdir()
+    elif kind == 'symlink':
+        (tmp_path / 'link').symlink_to(tmp_path, target_is_directory=True)
+    elif kind == 'special':
+        os.mkfifo(tmp_path / 'fifo')
+    else:
+        (tmp_path / 'one').write_bytes(b'12')
+        (tmp_path / 'two').write_bytes(b'34')
+        monkeypatch.setattr(subject, 'SNAPSHOT_MAX_ENTRIES' if kind == 'entries' else 'SNAPSHOT_MAX_BYTES', 1)
+    with pytest.raises(ValueError):
+        subject.snapshot_bytes(tmp_path)
+
+
 @pytest.mark.parametrize('kind', ['root_permissions', 'root_symlink', 'final_symlink', 'existing', 'parent_symlink'])
 def test_cli_directory_precheck_precedes_credentials_json_load(case, monkeypatch, tmp_path, kind):
     root = case.receipt_path.parent
@@ -860,7 +1001,7 @@ def test_cli_directory_precheck_precedes_credentials_json_load(case, monkeypatch
 def repin_fixture_snapshot(case):
     """Model independently approved retained bytes, not a runtime override or hash repair."""
     root = subject.Path(case.installation.config['merchant_inputs'])
-    checksum = subject.tree_hash(root)
+    checksum = tree_hash(root)
     case.installation.config['merchant_inputs_sha256'] = checksum
     case.installation.state['config']['merchant_inputs_sha256'] = checksum
     case.installation.state['deployment']['catalogue_config']['merchant_inputs_sha256'] = checksum
