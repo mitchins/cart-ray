@@ -3,7 +3,7 @@ import {
   loadCatalogue, loadPersistedCart, persistCart, addToCart, cartSnapshot,
   createCheckoutAndStorePending, processCheckoutReturn, pollCheckoutDetails,
   confirmedCheckoutView, expiredCheckoutView, unconfirmedCheckoutView, cancelledCheckoutView,
-  loadBrowserAttempt, reconcileBrowserAttempt, checkoutRecoveryPath,
+  loadBrowserAttempt, reconcileBrowserAttempt, checkoutRecoveryPath, browserStorage,
 } from './core-storefront.js';
 
 export async function createAdapter(config) {
@@ -13,7 +13,7 @@ export async function createAdapter(config) {
   const catalogue=await loadCatalogue(source);
   const currencies=new Set(catalogue.products.map(product=>product.currency));
   if(currencies.size!==1)throw new Error('The catalogue must use one checkout currency.');
-  let storage; try {storage=window.localStorage;} catch {storage=null;}
+  let storage=browserStorage();
   const restored=loadPersistedCart(storage,catalogue);
   const cart=restored.cart; let revision=restored.revision;
   const attemptKey='cartray.checkout-attempt.v1';
@@ -37,6 +37,7 @@ export async function createAdapter(config) {
     return null;
   }
   function releaseLegacyAttempt(requestId){
+    if(typeof requestId!=='string')return;
     try{
       const saved=JSON.parse(storage?.getItem(attemptKey)||'null');
       if(saved?.requestId===requestId)storage.removeItem(attemptKey);
@@ -97,6 +98,7 @@ export async function createAdapter(config) {
     },
     setPermission(value){if(!this.attemptPending)this.state.permission=value===true;},
     async checkout({receiptOnly=false}={}){
+      storage=browserStorage();
       if(this.checkoutLocked || !this.checkoutEnabled || !this.count())throw new Error('Checkout is not available.');
       const status=await reconcileBrowserAttempt(source,storage);
       attempt=restoreAttempt();
@@ -161,7 +163,9 @@ export async function createAdapter(config) {
       if(result.state==='confirmed'||result.state==='expired'){
         try{
           if(!loadBrowserAttempt(source,storage)){
-            releaseLegacyAttempt(attempt?.requestId);attempt=restoreAttempt();this.attemptPending=Boolean(attempt);
+            // Only the reconciled session proves which legacy request this return owns.
+            if(knownSession?.sessionId===sessionId)releaseLegacyAttempt(knownSession.requestId);
+            attempt=restoreAttempt();this.attemptPending=Boolean(attempt);
           }
         }catch{this.attemptPending=true;}
       }

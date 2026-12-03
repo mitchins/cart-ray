@@ -153,6 +153,37 @@ test('fresh-module unreadable submitted attempt is not absent: no writes or POST
   assert.equal(posts,1);assert.equal(loadBrowserAttempt(configuration,storage).payload.checkout_request_id,'checkout_native');
 });
 
+test('native localStorage property getter failure stays unknown across fresh reload and receipt-only choice',async()=>{
+  const storage=storageFixture();let denied=false,original,posts=0;
+  const previousWindow=globalThis.window;
+  globalThis.window={get localStorage(){if(denied)throw Error('property access denied');return storage;}};
+  try{
+    const before=await import(`../storefront/app.js?native-before=${crypto.randomUUID()}`);
+    await assert.rejects(before.createCheckoutAndStorePending(options(before.browserStorage(),{fetchImpl:async(_url,request)=>{
+      original=request.body;posts++;throw Error('lost POST response');
+    }})));
+    const bytes=storage.getItem(attemptKey);const allBytes=[...storage.data];
+    denied=true;
+    const reloaded=await import(`../storefront/app.js?native-denied=${crypto.randomUUID()}`);
+    const unknown=reloaded.browserStorage();
+    assert.notEqual(unknown,null);assert.throws(()=>unknown.getItem(attemptKey),/unknown/);
+    await assert.rejects(reloaded.createCheckoutAndStorePending(options(unknown,{
+      receiptOnly:true,requestId:'checkout_replacement_after_property_failure',
+      fetchImpl:async()=>{posts++;assert.fail('must not POST while storage acquisition is unknown');},
+    })),/could not be read/);
+    assert.equal(posts,1);assert.equal(storage.getItem(attemptKey),bytes);assert.deepEqual([...storage.data],allBytes);
+    denied=false;
+    await reloaded.createCheckoutAndStorePending(options(reloaded.browserStorage(),{
+      requestId:'checkout_should_not_replace_original',receiptOnly:true,fetchImpl:async(_url,request)=>{
+        posts++;assert.equal(request.body,original);return response();
+      },
+    }));
+    assert.equal(posts,2);assert.equal(reloaded.loadBrowserAttempt(configuration,storage).payload.checkout_request_id,'checkout_native');
+  }finally{
+    if(previousWindow===undefined)delete globalThis.window;else globalThis.window=previousWindow;
+  }
+});
+
 test('legacy receipt-only attempt persists its submitted phase and returned session without a retroactive grant',async()=>{
   const storage=storageFixture();let posts=0;
   const fetchImpl=async(_url,request)=>{

@@ -518,8 +518,17 @@ function checkoutRequestId() {
   return `checkout_${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
-function browserStorage() {
-  try { return window.localStorage; } catch { return null; }
+function unknownStorageAccess() {
+  throw new Error("Browser storage access is unknown. Restore access and reload before retrying checkout.");
+}
+
+// A denied property read cannot establish that no prior checkout exists.
+const UNKNOWN_BROWSER_STORAGE = Object.freeze({
+  getItem: unknownStorageAccess, setItem: unknownStorageAccess, removeItem: unknownStorageAccess,
+});
+
+export function browserStorage() {
+  try { return window.localStorage; } catch { return UNKNOWN_BROWSER_STORAGE; }
 }
 
 function returnDetails(location) {
@@ -549,7 +558,7 @@ async function boot() {
     status.textContent = "Catalogue is currently unavailable.";
     return;
   }
-  const storage = browserStorage();
+  let storage = browserStorage();
   const restored = loadPersistedCart(storage, catalogue);
   const cart = restored.cart;
   let revision = restored.revision;
@@ -624,7 +633,9 @@ async function boot() {
     checkoutButton.addEventListener("click", async () => {
       checkoutLocked = true;
       renderCart();
-      const submit = receiptOnly => createCheckoutAndStorePending({
+      const submit = receiptOnly => {
+        storage = browserStorage();
+        return createCheckoutAndStorePending({
           configuration,
           catalogueVersion: catalogue.version,
           cart,
@@ -634,6 +645,7 @@ async function boot() {
           storage,
           receiptOnly,
         });
+      };
       try {
         const checkout = await submit(false);
         window.location.assign(checkout.state ? checkoutRecoveryPath(window.location.pathname, checkout) : checkout.url);
