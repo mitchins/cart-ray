@@ -29,7 +29,12 @@ function renderCart(){
   $('#review-invitation-opt-in')?.addEventListener('change',e=>adapter.setPermission(e.target.checked));
   $('#checkout').addEventListener('click',async()=>{
     if(busy)return; busy=true;$('#checkout').disabled=true;
-    try{const next=await adapter.checkout();location.assign(next);}catch{message('Checkout is currently unavailable. Your cart is still here. Please try again.',true);renderCart();}finally{busy=false;}
+    try{const next=await adapter.checkout();location.assign(next);}catch(error){
+      if(error.receiptOnlyAvailable && globalThis.confirm?.('Browser access cannot be saved. Continue with receipt-only checkout?')){
+        try{location.assign(await adapter.checkout({receiptOnly:true}));return;}catch{ /* Keep the attempt for retry. */ }
+      }
+      message('Checkout is currently unavailable. Your cart is still here. Retry resumes the same checkout.',true);renderCart();
+    }finally{busy=false;}
   });
 }
 function checkoutPreview(){
@@ -54,6 +59,10 @@ async function renderReturn(result){
     const reference=document.createElement('p');reference.className='cr-confirmation-reference';
     reference.textContent=`Order reference: ${result.orderReference}`;
     $('#content .button-row').before(reference);
+  }
+  if(!adapter.preview && state==='confirmed' && /^\/(?:[A-Za-z0-9_-]+\/)*order-access#token=[A-Za-z0-9_-]{43}$/.test(result?.accessPath)){
+    const access=document.createElement('a');access.className='button';access.textContent='Access your purchase';
+    access.href=result.accessPath;access.referrerPolicy='no-referrer';$('#content .button-row').append(access);
   }
   if(!adapter.preview && state==='confirmed' && result?.purchasedItems?.length){
     const receipt=document.createElement('ul');receipt.setAttribute('aria-label','Purchased items');receipt.className='cr-confirmation-items';

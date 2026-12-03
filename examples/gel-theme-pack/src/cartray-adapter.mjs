@@ -3,6 +3,7 @@ import {
   loadCatalogue, loadPersistedCart, persistCart, addToCart, cartSnapshot,
   createCheckoutAndStorePending, processCheckoutReturn, pollCheckoutDetails,
   confirmedCheckoutView, expiredCheckoutView, unconfirmedCheckoutView, cancelledCheckoutView,
+  loadBrowserAttempt,
 } from './core-storefront.js';
 
 export async function createAdapter(config) {
@@ -24,6 +25,13 @@ export async function createAdapter(config) {
   if (!validAttempt(attempt) || attempt.catalogueVersion!==catalogue.version) {
     attempt=null;
     try {storage?.removeItem(attemptKey);} catch { /* storage is optional */ }
+  }
+  const browserAttempt=loadBrowserAttempt(source,storage);
+  if(browserAttempt?.payload){
+    attempt={requestId:browserAttempt.payload.checkout_request_id,catalogueVersion:browserAttempt.catalogueVersion,
+      revision:browserAttempt.revision,items:browserAttempt.items,
+      permission:browserAttempt.payload.review_invitation_opt_in===true,
+      wordingVersion:browserAttempt.payload.review_invitation_wording_version,nativeHandover:true};
   }
   const params=new URLSearchParams(location.search);
   const local=new Map(config.catalogue.products.map(p=>[p.product_key,p]));
@@ -69,7 +77,7 @@ export async function createAdapter(config) {
       addToCart(cart,p);revision++;persistCart(storage,catalogue.version,cart,revision);return true;
     },
     setPermission(value){if(!this.attemptPending)this.state.permission=value===true;},
-    async checkout(){
+    async checkout({receiptOnly=false}={}){
       if(this.checkoutLocked || !this.checkoutEnabled || !this.count())throw new Error('Checkout is not available.');
       const snapshot=cartSnapshot(cart);
       const permission=this.permissionEnabled?this.state.permission:false;
@@ -78,13 +86,14 @@ export async function createAdapter(config) {
         throw new Error('A previous checkout may have started. Contact the store before starting another.');
       if(!attempt){
         attempt={requestId:`checkout_${crypto.randomUUID().replaceAll('-','')}`,catalogueVersion:catalogue.version,
-          revision,items:snapshot,permission,wordingVersion:source.reviewInvitationWordingVersion || 'review-invitation-v3'};
+          revision,items:snapshot,permission,wordingVersion:source.reviewInvitationWordingVersion || 'review-invitation-v3',nativeHandover:true};
         try {storage?.setItem(attemptKey,JSON.stringify(attempt));} catch { /* retain in memory */ }
       }
       this.attemptPending=true;this.checkoutLocked=true;
       try{
         const result=await createCheckoutAndStorePending({configuration:source,catalogueVersion:catalogue.version,cart,revision,
           requestId:attempt.requestId,storage,
+          receiptOnly,legacyAttempt:attempt.nativeHandover!==true,
           reviewInvitationOptIn:this.permissionEnabled?attempt.permission:undefined,
           reviewInvitationWordingVersion:attempt.wordingVersion || source.reviewInvitationWordingVersion || 'review-invitation-v1'});
         try {storage?.removeItem(attemptKey);} catch { /* return may still be checked */ }
@@ -112,10 +121,13 @@ export async function createAdapter(config) {
       const view=result.state==='confirmed'?confirmedCheckoutView(result.cleared,result.receipt,products):result.state==='expired'?expiredCheckoutView():unconfirmedCheckoutView(result.state);
       this.checkoutLocked=view.checkoutLocked;
       if(result.cleared)revision=0;
+      if((result.state==='confirmed'||result.state==='expired') && !loadBrowserAttempt(source,storage)){
+        attempt=null;this.attemptPending=false;
+      }
       // Return polling never reapplies cart preferences: another tab may own newer/frozen state.
       // The next editable cart load applies its presentation cap before showing controls.
-      if(result.state==='confirmed'||result.state==='expired')history.replaceState(null,'',location.pathname);
-      returnResult={state:result.state||'unavailable',...view};return returnResult;
+      if(result.state==='expired')history.replaceState(null,'',location.pathname);
+      returnResult={state:result.state||'unavailable',...view,...(result.accessPath?{accessPath:result.accessPath}:{})};return returnResult;
     },
   };
   return adapter;

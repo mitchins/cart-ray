@@ -333,6 +333,7 @@ test("a cart changed during checkout creation cannot be cleared by that checkout
   });
   addToCart(cart, catalogue.products[1]);
   persistCart(storage, catalogue.version, cart, 2);
+  while (!resolveCheckout) await new Promise(resolve => setTimeout(resolve, 0));
   resolveCheckout({ ok: true, json: async () => ({ checkout_url: "https://checkout.stripe.test/session", session_id: "cs_test_race" }) });
   await checkoutPromise;
 
