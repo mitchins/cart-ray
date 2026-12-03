@@ -46,7 +46,7 @@ jobs:
       - name: Test resumable test-only installation operator
         run: |
           uv run --locked pytest modules/reviews/operator/tests
-          node --test modules/reviews/operator/tests/*.test.mjs
+          node --test --experimental-test-isolation=none modules/reviews/operator/tests/*.test.mjs
       - name: Test Reviews moderation console
         run: node --test modules/reviews/console/tests/*.test.mjs
       - name: Test Reviews console fixture safety
@@ -147,7 +147,7 @@ jobs:
           node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/reviews-provider.lcov modules/reviews/tests/provider_reconciliation.test.mjs
           node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/reviews-publication.lcov modules/reviews/publication/tests/*.test.mjs
           node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/reviews-console.lcov modules/reviews/console/tests/*.test.mjs
-          node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/reviews-operator.lcov modules/reviews/operator/tests/*.test.mjs
+          node --test --experimental-test-isolation=none --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/reviews-operator.lcov modules/reviews/operator/tests/*.test.mjs
       - name: Scan and await quality gate
         uses: SonarSource/sonarqube-scan-action@7006c4492b2e0ee0f816d36501671557c97f5995 # v8.1.0
         with:
