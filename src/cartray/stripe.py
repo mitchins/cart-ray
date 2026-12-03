@@ -415,4 +415,6 @@ def _checkout_session_form(spec: CheckoutSpec) -> dict[str, str]:
     for index, (price_id, quantity) in enumerate(spec.line_items):
         form[f"line_items[{index}][price]"] = price_id
         form[f"line_items[{index}][quantity]"] = str(quantity)
+    if spec.invoice_creation_enabled:
+        form["invoice_creation[enabled]"] = "true"
     return form

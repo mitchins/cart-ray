@@ -133,6 +133,12 @@ class CheckoutSpec:
     success_url: str
     cancel_url: str
     metadata: dict[str, str]
+    # Internal preparation only; activation requires a separate merchant-policy gate.
+    invoice_creation_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.invoice_creation_enabled) is not bool:
+            raise CheckoutValidationError("invoice_creation_enabled must be a bool")
 
 
 @dataclass(frozen=True)
