@@ -22,6 +22,127 @@ function options(storage, overrides={}) {
 }
 function response(value=result) { return {ok:true, json:async()=>value}; }
 
+function nativeReturnDocument() {
+  class Element {
+    constructor(tag) {
+      this.tag=tag;this.children=[];this.dataset={};this.attributes={};this.listeners=new Map();
+      this.textContent='';this.hidden=false;
+    }
+    append(...nodes) {
+      for(const node of nodes){node.parent=this;this.children.push(node);}
+    }
+    replaceChildren(...nodes) {
+      this.children=[];this.append(...nodes);this.onReplaceChildren?.();
+    }
+    after(node) {
+      assert.ok(this.parent,'inserted return content must be attached to the document');
+      node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this)+1,0,node);
+    }
+    setAttribute(name,value) { this.attributes[name]=value; }
+    addEventListener(name,handler) { this.listeners.set(name,handler); }
+  }
+  const root=new Element('main');
+  const elements=new Map([
+    ['#status',new Element('p')],['#products',new Element('section')],['#cart',new Element('ul')],
+    ['#checkout',new Element('button')],['#continue-shopping',new Element('a')],
+  ]);
+  root.append(...elements.values());elements.get('#continue-shopping').hidden=true;
+  let finished;
+  const done=new Promise(resolve=>{finished=resolve;});
+  elements.get('#cart').onReplaceChildren=()=>{
+    if(elements.get('#status').textContent==='Your order is confirmed.')finished();
+  };
+  return {root,elements,done,document:{
+    querySelector:selector=>elements.get(selector)??null,
+    createElement:tag=>new Element(tag),
+  }};
+}
+
+test('exchange sends only the persisted handover wire contract as a JSON POST',async()=>{
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const bytes=storage.getItem(handoverKey),persisted=JSON.parse(bytes);let exchanges=0;
+  const access=await exchangeBrowserHandover(configuration,storage,persisted.sessionId,async(url,request)=>{
+    exchanges++;
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);
+    assert.equal(request.method,'POST');assert.equal(new Headers(request.headers).get('Content-Type'),'application/json');
+    assert.equal(request.cache,'no-store');assert.equal(typeof request.body,'string');
+    assert.deepEqual(JSON.parse(request.body),{
+      session_id:persisted.sessionId,verifier:persisted.verifier,proof:persisted.proof,
+    });
+    return response({path});
+  });
+  assert.equal(access,path);assert.equal(exchanges,1);assert.equal(storage.getItem(handoverKey),bytes);
+});
+
+test('actual native boot keeps the confirmed receipt after a lost exchange and adds local access on refresh without checkout POST',async()=>{
+  const storage=storageFixture();
+  persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const handoverBytes=storage.getItem(handoverKey);
+  const receipt={order_reference:'cr_'+'a'.repeat(32),currency:'aud',
+    items:[{product_key:'A',quantity:2,unit_amount_minor:1250}]};
+  const nativeCatalogue={...catalogue,products:[{...catalogue.products[0],title:'Purchased course',currency:'AUD',amount_minor:9500}]};
+  const previous=new Map(['window','document','fetch'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  const requests=[],exchangeBodies=[];let exchanges=0;
+  try{
+    for(const refreshed of [false,true]){
+      const fixture=nativeReturnDocument();const historyCalls=[];
+      const location={pathname:'/purchase-return/',search:`?checkout=complete&session_id=${result.session_id}`,
+        assign:()=>assert.fail('a return must not navigate back to checkout')};
+      globalThis.window={CARTRAY_STOREFRONT:configuration,localStorage:storage,location,
+        history:{replaceState:(...args)=>historyCalls.push(args)},confirm:()=>assert.fail('return must not start a checkout')};
+      globalThis.document=fixture.document;
+      globalThis.fetch=async(url,request)=>{
+        requests.push({url,method:request?.method??'GET'});
+        if(url===`${configuration.apiBaseUrl}/catalogue`)return response(nativeCatalogue);
+        if(url===`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`)return response({state:'confirmed',receipt});
+        if(url===`${configuration.apiBaseUrl}/checkout-access`){
+          exchanges++;exchangeBodies.push(request.body);
+          if(!refreshed)throw Error('lost exchange response');
+          return response({path});
+        }
+        assert.fail(`unexpected return request: ${url}`);
+      };
+      let timeout;
+      try{
+        await Promise.race([
+          (async()=>{
+            await import(`../storefront/app.js?native-return-boot=${crypto.randomUUID()}`);
+            await fixture.done;
+          })(),
+          new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('native return boot did not finish')),2000);}),
+        ]);
+      }finally{clearTimeout(timeout);}
+      const status=fixture.elements.get('#status');
+      assert.equal(status.textContent,'Your order is confirmed.');assert.equal(status.hidden,false);
+      const receipts=fixture.root.children.filter(node=>node.tag==='ul'&&node.attributes['aria-label']==='Purchased items');
+      assert.equal(receipts.length,1);assert.equal(receipts[0].hidden,false);
+      assert.equal(receipts[0].children.length,1);
+      assert.match(receipts[0].children[0].textContent,/^Purchased course × 2 .*12\.50/);
+      assert.doesNotMatch(receipts[0].children[0].textContent,/95\.00/);
+      assert.ok(fixture.root.children.some(node=>node.textContent===`Order reference: ${receipt.order_reference}`));
+      const accessLinks=fixture.root.children.filter(node=>node.tag==='a'&&node.textContent==='Access your purchase');
+      assert.equal(accessLinks.length,refreshed?1:0);
+      if(refreshed){
+        assert.equal(accessLinks[0].href,path);assert.match(accessLinks[0].href,/^\/order-access#token=[A-Za-z0-9_-]{43}$/);
+        assert.equal(accessLinks[0].referrerPolicy,'no-referrer');assert.equal(accessLinks[0].hidden,false);
+      }
+      assert.equal(fixture.elements.get('#continue-shopping').hidden,false);
+      assert.equal(historyCalls.length,0,'keep the public return session available for refresh');
+      assert.equal(storage.getItem(handoverKey),handoverBytes);
+      assert.equal(storage.getItem('cartray.pending-checkout.v1'),null);
+    }
+    assert.equal(exchanges,2);assert.equal(exchangeBodies[0],exchangeBodies[1]);
+    assert.equal(requests.filter(request=>request.method==='POST'&&request.url===`${configuration.apiBaseUrl}/checkout`).length,0);
+    assert.deepEqual(requests.map(request=>request.method),['GET','GET','POST','GET','GET','POST']);
+  }finally{
+    for(const [key,descriptor] of previous){
+      if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];
+    }
+  }
+});
+
 test('32-byte verifier and exact frozen payload are persisted and read back before POST', async()=>{
   const storage=storageFixture();
   let count=0;
