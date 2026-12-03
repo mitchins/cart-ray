@@ -57,13 +57,21 @@ class CheckoutRequest:
     items: tuple[CanonicalItem, ...]
     review_invitation_opt_in: bool = False
     review_invitation_wording_version: str = REVIEW_INVITATION_WORDING_VERSION
+    browser_challenge: str | None = None
+
+    def __post_init__(self):
+        if self.browser_challenge is not None:
+            from .order_access import canonical_browser_value
+
+            if not canonical_browser_value(self.browser_challenge):
+                raise CheckoutValidationError("invalid browser challenge")
 
     @classmethod
     def from_payload(cls, payload: dict[str, object]) -> CheckoutRequest:
         if not isinstance(payload, dict):
             raise CheckoutValidationError("checkout request must be a JSON object")
         allowed = {"checkout_request_id", "manifest_version", "items", "review_invitation_opt_in",
-                   "review_invitation_wording_version"}
+                   "review_invitation_wording_version", "browser_challenge"}
         unknown = set(payload) - allowed
         if unknown:
             raise CheckoutValidationError(f"unsupported checkout fields: {sorted(unknown)!r}")
@@ -94,6 +102,7 @@ class CheckoutRequest:
                 manifest_version=manifest_version,
                 items=items,
                 review_invitation_opt_in=opt_in, review_invitation_wording_version=wording,
+                browser_challenge=payload.get("browser_challenge"),
             )
         except (KeyError, TypeError) as error:
             raise CheckoutValidationError("invalid checkout request") from error
@@ -139,3 +148,4 @@ class CheckoutSpec:
 class CheckoutRedirect:
     session_id: str
     url: str
+    browser_proof: str | None = None

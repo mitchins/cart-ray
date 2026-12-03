@@ -3,6 +3,7 @@ import {
   loadCatalogue, loadPersistedCart, persistCart, addToCart, cartSnapshot,
   createCheckoutAndStorePending, processCheckoutReturn, pollCheckoutDetails,
   confirmedCheckoutView, expiredCheckoutView, unconfirmedCheckoutView, cancelledCheckoutView,
+  loadBrowserAttempt, reconcileBrowserAttempt, checkoutRecoveryPath, browserStorage,
 } from './core-storefront.js';
 
 export async function createAdapter(config) {
@@ -12,18 +13,45 @@ export async function createAdapter(config) {
   const catalogue=await loadCatalogue(source);
   const currencies=new Set(catalogue.products.map(product=>product.currency));
   if(currencies.size!==1)throw new Error('The catalogue must use one checkout currency.');
-  let storage; try {storage=window.localStorage;} catch {storage=null;}
+  let storage=browserStorage();
   const restored=loadPersistedCart(storage,catalogue);
   const cart=restored.cart; let revision=restored.revision;
   const attemptKey='cartray.checkout-attempt.v1';
   let attempt=null;
-  try { attempt=JSON.parse(storage?.getItem(attemptKey)||'null'); } catch { attempt=null; }
+  let attemptReadUnknown=false;
   const validAttempt = value => value && typeof value.requestId==='string' && /^checkout_[a-f0-9]{32}$/.test(value.requestId)
     && typeof value.catalogueVersion==='string' && Number.isSafeInteger(value.revision) && Array.isArray(value.items)
     && typeof value.permission==='boolean';
-  if (!validAttempt(attempt) || attempt.catalogueVersion!==catalogue.version) {
-    attempt=null;
+  function restoreAttempt(){
+    // Finish both reads before changing either record. A failed read is not absence.
+    const browserAttempt=loadBrowserAttempt(source,storage);
+    const legacy=JSON.parse(storage?.getItem(attemptKey)||'null');
+    if(browserAttempt?.payload){
+      return {requestId:browserAttempt.payload.checkout_request_id,catalogueVersion:browserAttempt.catalogueVersion,
+        revision:browserAttempt.revision,items:browserAttempt.items,
+        permission:browserAttempt.payload.review_invitation_opt_in===true,
+        wordingVersion:browserAttempt.payload.review_invitation_wording_version,nativeHandover:true};
+    }
+    if(validAttempt(legacy) && legacy.catalogueVersion===catalogue.version)return legacy;
     try {storage?.removeItem(attemptKey);} catch { /* storage is optional */ }
+    return null;
+  }
+  function releaseLegacyAttempt(requestId){
+    if(typeof requestId!=='string')return;
+    try{
+      const saved=JSON.parse(storage?.getItem(attemptKey)||'null');
+      if(saved?.requestId===requestId)storage.removeItem(attemptKey);
+    }catch{ /* Do not retire a record whose owner cannot be read. */ }
+  }
+  try{attempt=restoreAttempt();}catch{attemptReadUnknown=true;}
+  let knownSession=null;
+  if(!attemptReadUnknown){
+    try{
+      knownSession=await reconcileBrowserAttempt(source,storage);
+      if(knownSession?.state==='expired'){
+        releaseLegacyAttempt(knownSession.requestId);attempt=restoreAttempt();
+      }
+    }catch{attemptReadUnknown=true;}
   }
   const params=new URLSearchParams(location.search);
   const local=new Map(config.catalogue.products.map(p=>[p.product_key,p]));
@@ -45,7 +73,7 @@ export async function createAdapter(config) {
     }
     if(changed){revision++;persistCart(storage,catalogue.version,cart,revision);}
   }
-  if(!attempt && params.get('checkout')!=='complete')reconcileEditableCart();
+  if(!attempt && !attemptReadUnknown && params.get('checkout')!=='complete')reconcileEditableCart();
   let returnResult=null;
   const adapter={
     preview:false, products, currency:[...currencies][0], state:{permission:attempt ? attempt.permission : source.reviewInvitationDefaultChecked===true},
@@ -53,7 +81,7 @@ export async function createAdapter(config) {
     permissionWording:source.reviewInvitationWording,
     checkoutEnabled:source.checkoutEnabled===true,
     checkoutLocked:params.get('checkout')==='complete',
-    attemptPending:Boolean(attempt),
+    attemptPending:Boolean(attempt)||attemptReadUnknown,
     getCart(){return products.filter(p=>cart.has(p.product_key)).map(p=>({...p,quantity:cart.get(p.product_key)}));},
     count(){return this.getCart().reduce((n,p)=>n+p.quantity,0);},
     subtotal(){return this.getCart().reduce((n,p)=>n+p.quantity*p.amount_minor,0);},
@@ -69,8 +97,17 @@ export async function createAdapter(config) {
       addToCart(cart,p);revision++;persistCart(storage,catalogue.version,cart,revision);return true;
     },
     setPermission(value){if(!this.attemptPending)this.state.permission=value===true;},
-    async checkout(){
+    async checkout({receiptOnly=false}={}){
+      storage=browserStorage();
       if(this.checkoutLocked || !this.checkoutEnabled || !this.count())throw new Error('Checkout is not available.');
+      const status=await reconcileBrowserAttempt(source,storage);
+      attempt=restoreAttempt();
+      if(attemptReadUnknown&&attempt)this.state.permission=attempt.permission;
+      attemptReadUnknown=false;this.attemptPending=Boolean(attempt);
+      if(status?.state==='confirmed'||status?.state==='expired'){
+        if(status.state==='expired')releaseLegacyAttempt(status.requestId);
+        return checkoutRecoveryPath(location.pathname,status);
+      }
       const snapshot=cartSnapshot(cart);
       const permission=this.permissionEnabled?this.state.permission:false;
       if(attempt && (attempt.catalogueVersion!==catalogue.version || attempt.revision!==revision ||
@@ -78,18 +115,19 @@ export async function createAdapter(config) {
         throw new Error('A previous checkout may have started. Contact the store before starting another.');
       if(!attempt){
         attempt={requestId:`checkout_${crypto.randomUUID().replaceAll('-','')}`,catalogueVersion:catalogue.version,
-          revision,items:snapshot,permission,wordingVersion:source.reviewInvitationWordingVersion || 'review-invitation-v3'};
+          revision,items:snapshot,permission,wordingVersion:source.reviewInvitationWordingVersion || 'review-invitation-v3',nativeHandover:true};
         try {storage?.setItem(attemptKey,JSON.stringify(attempt));} catch { /* retain in memory */ }
       }
       this.attemptPending=true;this.checkoutLocked=true;
       try{
         const result=await createCheckoutAndStorePending({configuration:source,catalogueVersion:catalogue.version,cart,revision,
           requestId:attempt.requestId,storage,
+          receiptOnly,legacyAttempt:attempt.nativeHandover!==true,
           reviewInvitationOptIn:this.permissionEnabled?attempt.permission:undefined,
           reviewInvitationWordingVersion:attempt.wordingVersion || source.reviewInvitationWordingVersion || 'review-invitation-v1'});
         try {storage?.removeItem(attemptKey);} catch { /* return may still be checked */ }
         attempt=null;this.attemptPending=false;
-        return result.url;
+        return result.state?checkoutRecoveryPath(location.pathname,result):result.url;
       }catch(error){
         // A 400 is a definitive validation rejection. Network failures, 409
         // in-progress responses and server errors retain the idempotency key.
@@ -103,19 +141,38 @@ export async function createAdapter(config) {
     },
     async returnState(){
       if(returnResult)return returnResult;
+      let sessionId=params.get('session_id');
+      let recovered=null;
       if(params.get('checkout')==='cancelled'){
-        this.checkoutLocked=false;history.replaceState(null,'',location.pathname);
-        returnResult={state:'cancelled',...cancelledCheckoutView()};return returnResult;
+        recovered=knownSession;
+        if(!recovered || !['confirmed','expired'].includes(recovered.state)){
+          this.checkoutLocked=false;
+          if(!attempt && !attemptReadUnknown)history.replaceState(null,'',location.pathname);
+          return {state:'cancelled',...cancelledCheckoutView(),
+            ...((attempt||attemptReadUnknown)?{message:'A previous checkout may still be open. Return to your cart to resume the same request.'}:{})};
+        }
+        sessionId=recovered.sessionId;
+        if(recovered.state==='confirmed')history.replaceState(null,'',checkoutRecoveryPath(location.pathname,recovered));
       }
-      if(params.get('checkout')!=='complete')return null;
-      const result=await processCheckoutReturn({configuration:source,sessionId:params.get('session_id'),storage,catalogue,cart,revision,poll:pollCheckoutDetails});
+      if(params.get('checkout')!=='complete'&&!recovered)return null;
+      const result=await processCheckoutReturn({configuration:source,sessionId,storage,catalogue,cart,revision,
+        poll:recovered?async()=>recovered:pollCheckoutDetails});
       const view=result.state==='confirmed'?confirmedCheckoutView(result.cleared,result.receipt,products):result.state==='expired'?expiredCheckoutView():unconfirmedCheckoutView(result.state);
       this.checkoutLocked=view.checkoutLocked;
       if(result.cleared)revision=0;
+      if(result.state==='confirmed'||result.state==='expired'){
+        try{
+          if(!loadBrowserAttempt(source,storage)){
+            // Only the reconciled session proves which legacy request this return owns.
+            if(knownSession?.sessionId===sessionId)releaseLegacyAttempt(knownSession.requestId);
+            attempt=restoreAttempt();this.attemptPending=Boolean(attempt);
+          }
+        }catch{this.attemptPending=true;}
+      }
       // Return polling never reapplies cart preferences: another tab may own newer/frozen state.
       // The next editable cart load applies its presentation cap before showing controls.
-      if(result.state==='confirmed'||result.state==='expired')history.replaceState(null,'',location.pathname);
-      returnResult={state:result.state||'unavailable',...view};return returnResult;
+      if(result.state==='expired')history.replaceState(null,'',location.pathname);
+      returnResult={state:result.state||'unavailable',...view,...(result.accessPath?{accessPath:result.accessPath}:{})};return returnResult;
     },
   };
   return adapter;

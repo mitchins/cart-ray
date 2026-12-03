@@ -25,6 +25,7 @@ from cartray.errors import (
 )
 from cartray.models import CheckoutRequest
 from cartray.order_access import (
+    exchange_browser_proof,
     issue_order_access,
     issuer_token,
     purchased_resources,
@@ -50,7 +51,8 @@ from cartray.workers_crypto import WorkersEd25519Signer, WorkersEd25519Verifier
 from cartray.workers_transport import WorkersFetchTransport
 
 MAX_CHECKOUT_BODY_BYTES = 16_384
-_BROWSER_ROUTES = {"/catalogue": "GET", "/checkout": "POST", "/checkout-status": "GET"}
+_BROWSER_ROUTES = {"/catalogue": "GET", "/checkout": "POST", "/checkout-status": "GET",
+                   "/checkout-access": "POST"}
 _CHECKOUT_SESSION_ID_RE = re.compile(r"^cs_[A-Za-z0-9_]+$")
 _STATUS_UNAVAILABLE = "checkout status unavailable"
 
@@ -296,6 +298,40 @@ def create_app(
             resolved_catalogue.public_manifest(), headers={**cors.response_headers(), "Cache-Control": "no-store"}
         )
 
+    @app.post("/checkout-access")
+    async def checkout_access(request):
+        headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        try:
+            cors = _cors_policy(request.env, request, method="POST")
+            headers.update(cors.response_headers())
+        except CorsRejected:
+            return Response({"error": "origin not allowed"}, status=403, headers=headers)
+        except Exception:
+            return Response({"error": "order unavailable"}, status=503, headers=headers)
+        try:
+            if (getattr(request.env, "CARTRAY_ORDER_ACCESS_MODE", "disabled") != "test"
+                    or _test_environment(request.env) != "test"):
+                raise ValueError("unavailable")
+            if not await _client_rate_limit(request, "CHECKOUT_STATUS_RATE_LIMITER", "checkout-access"):
+                return Response({"error": "rate limit exceeded"}, status=429, headers=headers)
+            length = _request_header(request, "content-length")
+            if (length is None or not length.isdigit() or not 1 <= int(length) <= 3072
+                    or _request_header(request, "content-type") != "application/json"):
+                raise ValueError("unavailable")
+            raw = await request.bytes()
+            if len(raw) != int(length) or len(raw) > 3072:
+                raise ValueError("unavailable")
+            token = await exchange_browser_proof(
+                request.env.DB, _required_env(request.env, "CARTRAY_ORDER_ACCESS_KEY"),
+                _required_env(request.env, "CARTRAY_MERCHANT_ID"), "test", json.loads(raw),
+            )
+            path = getattr(request.env, "CARTRAY_ORDER_ACCESS_PATH", "/order-access")
+            if not isinstance(path, str) or not re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)*order-access", path):
+                raise ValueError("unavailable")
+            return Response({"path": path + "#token=" + quote(token, safe="")}, headers=headers)
+        except Exception:
+            return Response({"error": "order unavailable"}, status=404, headers=headers)
+
     @app.post("/checkout")
     async def checkout(request):
         try:
@@ -325,9 +361,10 @@ def create_app(
         except Exception:
             return Response({"error": "checkout unavailable"}, status=503, headers=cors.response_headers())
         return Response(
-            {"checkout_url": redirect.url, "session_id": redirect.session_id},
+            {"checkout_url": redirect.url, "session_id": redirect.session_id,
+             **({"browser_proof": redirect.browser_proof} if redirect.browser_proof else {})},
             status=201,
-            headers=cors.response_headers(),
+            headers={**cors.response_headers(), "Cache-Control": "no-store"},
         )
 
     @app.get("/checkout-status")
@@ -385,6 +422,7 @@ def create_app(
     @app.route("/catalogue", methods=["OPTIONS"])
     @app.route("/checkout", methods=["OPTIONS"])
     @app.route("/checkout-status", methods=["OPTIONS"])
+    @app.route("/checkout-access", methods=["OPTIONS"])
     async def preflight(request):
         try:
             method = _BROWSER_ROUTES[request.path]
@@ -429,6 +467,10 @@ async def checkout_service_from_environment(env) -> CheckoutService:
         review_invitations_enabled=_automatic_invitation_enabled(env),
         review_invitation_default_selected=getattr(env, "CARTRAY_REVIEW_INVITATION_DEFAULT", None) == "checked",
         store_review_subject=store_subject.subject_id if store_subject else None,
+        browser_access_key=(getattr(env, "CARTRAY_ORDER_ACCESS_KEY", None)
+                            if getattr(env, "CARTRAY_ORDER_ACCESS_MODE", "disabled") == "test" else None),
+        merchant_id=getattr(env, "CARTRAY_MERCHANT_ID", None),
+        environment=environment,
     )
 
 

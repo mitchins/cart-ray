@@ -11,12 +11,82 @@ import hashlib
 import hmac
 import json
 import re
+import time
 from urllib.parse import urlsplit
 
 from .store import _results
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+
+
+def _b64(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def canonical_browser_value(value) -> bool:
+    return (isinstance(value, str) and _TOKEN.fullmatch(value) is not None
+            and _b64(base64.urlsafe_b64decode(value + "=")) == value)
+
+
+def browser_fingerprint(legacy: str, challenge: str | None) -> str:
+    if challenge is None:
+        return legacy
+    if not canonical_browser_value(challenge):
+        raise ValueError("invalid browser challenge")
+    material = json.dumps(["browser-handover-fingerprint-v1", legacy, challenge], separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(material.encode()).hexdigest()
+
+
+def _browser_key(secret: str) -> bytes:
+    issuer_token(secret)  # Apply the existing key's availability policy.
+    return hmac.new(secret.encode(), b"cartray-browser-handover-key-v1", hashlib.sha256).digest()
+
+
+def browser_proof(secret: str, merchant: str, environment: str, row, challenge: str) -> str:
+    _capability(secret, merchant, environment, row["order_id"])
+    if not canonical_browser_value(challenge):
+        raise ValueError("invalid browser challenge")
+    material = json.dumps(["browser-handover-v1", merchant, environment, row["order_id"],
+                           row["external_session_id"], row["request_fingerprint"], challenge,
+                           row["created_at"] + 86400], separators=(",", ":")).encode()
+    return _b64(material) + "." + _b64(hmac.new(_browser_key(secret), material, hashlib.sha256).digest())
+
+
+async def exchange_browser_proof(db, secret, merchant, environment, payload, *, now=None):
+    """Proofs are public; only a holder of the pre-checkout verifier may exchange."""
+    if not isinstance(payload, dict) or set(payload) != {"proof", "verifier", "session_id"}:
+        raise ValueError("order unavailable")
+    proof, verifier, session = payload["proof"], payload["verifier"], payload["session_id"]
+    if (not isinstance(proof, str) or len(proof) > 2048 or not canonical_browser_value(verifier)
+            or not isinstance(session, str) or not re.fullmatch(r"cs_[A-Za-z0-9_]{1,252}", session)):
+        raise ValueError("order unavailable")
+    try:
+        encoded, mac = proof.split(".")
+        material = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        expected = _b64(hmac.new(_browser_key(secret), material, hashlib.sha256).digest())
+        if not hmac.compare_digest(expected, mac):
+            raise ValueError
+        scope = json.loads(material)
+        if not isinstance(scope, list) or len(scope) != 8:
+            raise ValueError
+        version, claimed_merchant, claimed_env, order, claimed_session, fingerprint, challenge, expiry = scope
+        derived = _b64(hashlib.sha256(base64.urlsafe_b64decode(verifier + "=")).digest())
+        if (version != "browser-handover-v1" or claimed_merchant != merchant or claimed_env != environment
+                or claimed_session != session or not canonical_browser_value(challenge)
+                or not hmac.compare_digest(derived, challenge) or type(expiry) is not int):
+            raise ValueError
+        result = await db.prepare("""SELECT o.order_id,o.request_fingerprint,o.created_at,s.external_session_id
+            FROM orders o JOIN checkout_sessions s USING(order_id)
+            WHERE o.order_id=? AND s.external_session_id=?""").bind(order, session).all()
+        rows = _results(result)
+        now = time.time() if now is None else now
+        if (len(rows) != 1 or rows[0]["request_fingerprint"] != fingerprint
+                or expiry != rows[0]["created_at"] + 86400 or not rows[0]["created_at"] <= now < expiry):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise ValueError("order unavailable") from error
+    return await issue_order_access(db, secret, merchant, environment, order)
 
 
 _RESOURCE_CONFIG_LIMIT = 65536
@@ -117,6 +187,13 @@ async def issue_order_access(db, secret: str, merchant: str, environment: str, o
     """Idempotently issue only for a confirmed purchase; never reactivate revocation."""
     token = _capability(secret, merchant, environment, order_id)
     digest = _digest(token)
+    entitlement = await db.prepare("""SELECT i.product_key,i.quantity,i.fulfilment_resources_json
+        FROM order_items i JOIN checkout_sessions s USING(order_id)
+        WHERE i.order_id=? AND s.settlement_state='confirmed'
+        AND EXISTS (SELECT 1 FROM outbox o WHERE o.order_id=i.order_id AND o.event_type='OrderConfirmed')
+        AND EXISTS (SELECT 1 FROM post_purchase_installation WHERE singleton=1 AND merchant_id=? AND environment=?)
+        """).bind(order_id, merchant, environment).all()
+    _resource_items(_results(entitlement))
     await db.prepare("""INSERT OR IGNORE INTO order_access(merchant,environment,order_id,token_digest)
         SELECT ?,?,?,? WHERE EXISTS (
           SELECT 1 FROM checkout_sessions s JOIN outbox o ON o.order_id=s.order_id
@@ -124,10 +201,16 @@ async def issue_order_access(db, secret: str, merchant: str, environment: str, o
         AND EXISTS (SELECT 1 FROM post_purchase_installation WHERE singleton=1 AND merchant_id=?
                     AND environment=?)""") \
         .bind(merchant, environment, order_id, digest, order_id, merchant, environment).run()
-    result = await db.prepare("""SELECT order_id FROM order_access WHERE merchant=? AND environment=?
-        AND order_id=? AND token_digest=? AND revoked_at IS NULL""").bind(merchant, environment, order_id, digest).all()
+    result = await db.prepare("""SELECT a.order_id FROM order_access a
+        JOIN checkout_sessions s USING(order_id)
+        WHERE a.merchant=? AND a.environment=? AND a.order_id=? AND a.token_digest=? AND a.revoked_at IS NULL
+        AND s.settlement_state='confirmed'
+        AND EXISTS (SELECT 1 FROM outbox o WHERE o.order_id=a.order_id AND o.event_type='OrderConfirmed')
+        AND EXISTS (SELECT 1 FROM post_purchase_installation WHERE singleton=1 AND merchant_id=? AND environment=?)
+        """).bind(merchant, environment, order_id, digest, merchant, environment).all()
     if len(_results(result)) != 1:
         raise ValueError("order access unavailable")
+    await purchased_resources(db, token, merchant, environment)
     return token
 
 
@@ -141,7 +224,10 @@ async def purchased_resources(db, token: str, merchant: str, environment: str) -
         WHERE a.token_digest=? AND a.merchant=? AND a.environment=?
           AND a.revoked_at IS NULL AND s.settlement_state='confirmed'
         ORDER BY i.product_key""").bind(digest, merchant, environment).all()
-    rows = _results(result)
+    return _resource_items(_results(result))
+
+
+def _resource_items(rows):
     if not rows:
         raise ValueError("order access unavailable")
     items = []
@@ -152,6 +238,8 @@ async def purchased_resources(db, token: str, merchant: str, environment: str) -
         ):
             raise ValueError("invalid purchased resources")
         items.append({"product_key": row["product_key"], "quantity": row["quantity"], "resources": resources})
+    if not any(item["resources"] for item in items):
+        raise ValueError("order access unavailable")
     return items
 
 
