@@ -31,4 +31,5 @@
 .cr-confirmation-items{list-style:none;padding:0;margin:1.25rem 0;border-block:1px solid var(--color-rule)}
 .cr-confirmation-item{padding:.75rem 0;overflow-wrap:anywhere}
 .cr-confirmation-item+.cr-confirmation-item{border-top:1px solid var(--color-rule)}
+.cr-confirmation-reference{overflow-wrap:anywhere}
 .cart-quantity{font-size:.88rem;margin-block:.5rem}

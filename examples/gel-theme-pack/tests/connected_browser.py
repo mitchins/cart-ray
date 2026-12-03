@@ -451,6 +451,14 @@ def main():
                     check(engine + f" confirmation reference visible at {width}",
                           reference_node.count() == 1 and reference_node.is_visible()
                           and reference_node.inner_text() == 'Order reference: ' + order_reference)
+                    check(engine + f" confirmation reference stays inside its card at {width}",
+                          reference_node.evaluate("""e=>{
+                            const card=e.closest('.cr-checkout-state'),box=card.getBoundingClientRect();
+                            const css=getComputedStyle(card),range=document.createRange();range.selectNodeContents(e);
+                            const left=box.left+parseFloat(css.borderLeftWidth)+parseFloat(css.paddingLeft);
+                            const right=box.right-parseFloat(css.borderRightWidth)-parseFloat(css.paddingRight);
+                            const rects=[...range.getClientRects()];
+                            return rects.length>0&&rects.every(r=>r.left>=left-1&&r.right<=right+1)}"""))
                     check(engine + f" confirmation reference reflows at {width}",
                           page.evaluate("document.documentElement.scrollWidth<=innerWidth+1"))
                     reference_shot = shots / f"connected-{prefix}{engine}-reference-{width}.png"
