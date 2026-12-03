@@ -2246,6 +2246,15 @@ def main():
     recipients = commands.add_parser(
         "reconfigure-test-recipients", help="change bounded sandbox destinations while OFF")
     recipients.add_argument("--config", type=Path, required=True)
+    first_send = commands.add_parser('first-send-order',
+                                    help='explicit exact-order TEST first receipt; senders stay OFF')
+    first_send.add_argument('--order', required=True)
+    first_send.add_argument('--confirm-test-order',
+                            help='repeat the exact order ID; never a recipient override')
+    first_send.add_argument('--dry-run', action='store_true',
+                            help='verify the exact-order plan without claims, capabilities or provider sends')
+    first_send.add_argument('--receipt', type=Path, required=True,
+                            help='new absolute protected JSONL operation receipt')
     activation = commands.add_parser(
         "activate", help="explicitly authorize the fixed no-backfill fence and test delivery"
     )
@@ -2283,7 +2292,13 @@ def main():
             else:
                 credentials = read_private(args.credentials) if args.credentials else None
                 installation = Installation(args.directory, credentials)
-                if args.command == 'reconfigure-test-recipients':
+                if args.command == 'first-send-order':
+                    if args.dry_run:
+                        result = installation.first_send_order(args.order, args.confirm_test_order,
+                                                               args.receipt, dry_run=True)
+                    else:
+                        result = installation.first_send_order(args.order, args.confirm_test_order, args.receipt)
+                elif args.command == 'reconfigure-test-recipients':
                     result = installation.reconfigure_test_recipients(read_private(args.config))
                 elif args.command == 'reconfigure-catalogue':
                     result = installation.reconfigure_catalogue(json.loads(args.config.read_text()))
@@ -2317,6 +2332,9 @@ def main():
                 else:
                     result = getattr(installation, args.command)()
             print(json.dumps(result, indent=2))
+            if args.command == 'first-send-order' and result.get('status') != (
+                    'PLAN_NO_SEND' if args.dry_run else 'ACCEPTED_NOT_DELIVERED'):
+                parser.exit(2, 'First send requires reconciliation; inspect the protected receipt and do not retry.\n')
     except (ValueError, CloudError, OSError, subprocess.CalledProcessError) as error:
         message = (
             str(error)

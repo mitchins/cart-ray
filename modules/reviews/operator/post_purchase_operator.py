@@ -47,6 +47,10 @@ def eligible_offers(merchant_inputs, lock):
 
 
 class PostPurchaseOperator:
+    def first_send_order(self, order_id, confirm_test_order, receipt, *, dry_run=False):
+        from first_send import first_send_order
+        return first_send_order(self, order_id, confirm_test_order, receipt, dry_run=dry_run)
+
     @property
     def has_post_purchase(self):
         return "post_purchase_config" in self.config
