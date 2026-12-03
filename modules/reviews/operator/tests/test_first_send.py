@@ -609,6 +609,48 @@ def test_send_without_repeat_grant_is_rejected_even_after_plan(case):
     assert not case.receipt_path.exists() and not case.phases
 
 
+@pytest.mark.parametrize(('method', 'stage', 'kind'), [
+    ('require_post_purchase_off', 'installation_policy', 'mismatch'),
+    ('assert_resources', 'remote_resource_identity', 'access_denied'),
+    ('check_post_purchase_release', 'retained_release', 'mismatch'),
+    ('verify_merchant_inputs', 'merchant_inputs', 'mismatch'),
+    ('check_post_purchase_handoff', 'credential_handoff', 'mismatch'),
+    ('check_resource_config_compatibility', 'resource_mapping', 'mismatch'),
+    ('check_current_post_purchase_off', 'active_off_bindings', 'transport'),
+    ('artifact_modules', 'artifact_integrity', 'mismatch'),
+    ('post_purchase_fence', 'checkpoint_classification', 'unclassified'),
+])
+def test_early_preflight_failure_records_fixed_diagnostic_without_private_values(
+        case, monkeypatch, capsys, method, stage, kind):
+    secret = 'never-print-provider-body-or-token'
+    errors = {
+        'mismatch': ValueError(secret),
+        'access_denied': subject.CloudError('Cloudflare HTTP 401 ' + secret),
+        'transport': subject.CloudError('Cloudflare unavailable ' + secret),
+        'unclassified': RuntimeError(secret),
+    }
+
+    def fail(*_args, **_kwargs):
+        raise errors[kind]
+
+    monkeypatch.setattr(case.installation, method, fail)
+    monkeypatch.setattr(operate, 'Installation', lambda *_args: case.installation)
+    monkeypatch.setattr(sys, 'argv', ['operate.py', '--directory', str(case.installation.directory),
+        'first-send-order', '--order', ORDER, '--dry-run', '--receipt', str(case.receipt_path)])
+    with pytest.raises(SystemExit) as error:
+        operate.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {'status': 'HOLD', 'provider_accepted': False, 'delivered': False}
+    raw = case.receipt_path.read_text()
+    final = json.loads(raw.splitlines()[-1])
+    assert final['failure_stage'] == stage and final['failure_category'] == kind
+    assert final['provider_outcome'] == 'not_attempted'
+    assert final['reviews_status'] == 'not_observed' and final['reviews_unchanged'] is None
+    assert secret not in raw + captured.out + captured.err
+    assert not case.phases and not case.stripe_calls and not case.writes
+
+
 def test_cli_dry_run_does_not_require_send_grant(case, monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(operate, 'Installation', lambda *_args: case.installation)

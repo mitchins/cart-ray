@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from cloud import stripe
+from cloud import CloudError, stripe
 from post_purchase_operator import OFF, SETTLE_SECONDS
 from topology import graph, secret_bindings
 
@@ -148,20 +148,27 @@ class ProjectionVerifier:
                 'verified': True}
 
 
-def preflight(installation):
+def preflight(installation, observe=None):
+    observe = observe or (lambda _stage: None)
+    observe('installation_policy')
     installation.require_post_purchase_off()
     if not installation.has_post_purchase or not installation.consolidated:
         raise ValueError('first send requires the retained consolidated TEST receipt installation')
-    deployment, _, build = installation.post_purchase_runtime()
+    deployment, _, build = installation.post_purchase_runtime(observe=observe)
+    observe('merchant_inputs')
     installation.verify_merchant_inputs()
     if build.get('merchant_inputs_sha256') != installation.config.get('merchant_inputs_sha256'):
         raise ValueError('first send requires the retained verified merchant snapshot')
+    observe('credential_handoff')
     installation.check_post_purchase_handoff()
+    observe('resource_mapping')
     installation.check_resource_config_compatibility(build)
     if 'fulfilment' in installation.config and build.get('resource_config_sha256') != sha(
             installation.credentials['fulfilment_resources'].encode()):
         raise ValueError('first send requires the retained resource mapping fingerprint')
+    observe('active_off_bindings')
     installation.check_current_post_purchase_off()
+    observe('artifact_integrity')
     installation.artifact_modules('source', build)
     modules = installation.artifact_modules('post-purchase', build)
     if len(modules) != 1 or modules[0][0] != 'post-purchase.mjs':
@@ -201,14 +208,19 @@ async def reviews_fingerprints(database, merchant, order_id):
 async def send(installation, order_id, runner, receipt, *, dry_run=False, journal=None, record_ledger=None):
     if not dry_run and (journal is None or record_ledger is None):
         raise ValueError('first send requires a durable private operation journal')
-    versions, retained_handler = preflight(installation)
+    def observe(stage):
+        receipt['stage'] = stage
+
+    versions, retained_handler = preflight(installation, observe)
     expected = (versions, retained_handler)
+    observe('checkpoint_classification')
     fence = installation.post_purchase_fence()
     if fence['status'] != 'retained':
         raise ValueError('retained installation/checkpoint required; never initialise a first-send fence')
     checkpoint = {key: fence[key] for key in ('activation_watermark', 'last_outbox_id')}
+    observe('settle_delay')
     time.sleep(SETTLE_SECONDS)
-    if preflight(installation) != expected:
+    if preflight(installation, observe) != expected:
         raise ValueError('OFF deployment changed while settling')
     merchant = installation.config['store_key']
     db = Database(installation.api, installation.db('commerce'), order_id, merchant=merchant, dry_run=dry_run)
@@ -216,7 +228,9 @@ async def send(installation, order_id, runner, receipt, *, dry_run=False, journa
     async def rows(sql, *params):
         return _results(await db.prepare(sql).bind(*params).all())
 
+    observe('reviews_observation')
     receipt['reviews_before'] = await reviews_fingerprints(db, merchant, order_id)
+    observe('confirmed_order')
     claims = await rows('SELECT workflow_key,state FROM post_purchase_executions '
         'WHERE merchant_id=? AND environment=? AND order_id=?', merchant, 'test', order_id)
     if claims:
@@ -238,6 +252,7 @@ async def send(installation, order_id, runner, receipt, *, dry_run=False, journa
         if any(row['revoked_at'] is not None for row in existing_access):
             raise ValueError('revoked order access cannot be reissued')
     vault = installation.vault()
+    observe('stripe_payment')
     installation.provider_ready()
     reader = StripeReader(vault['post_purchase_stripe_test_key'])
     session = await StripeCheckoutSessionRetriever(reader).retrieve(context.checkout_session_id)
@@ -246,6 +261,7 @@ async def send(installation, order_id, runner, receipt, *, dry_run=False, journa
             or not _is_settled(session.amount_total_minor, session.status, session.payment_status)
             or session.amount_total_minor != order.subtotal_minor):
         raise ValueError('authoritative Stripe TEST payment mismatch')
+    observe('signed_projection')
     verifier = CheckoutMetadataVerifier('test', {
         installation.config['namespace']: ProjectionVerifier(vault['signing_public'], runner)})
     projection = await verifier.verify(session_id=session.session_id, metadata=session.metadata)
@@ -275,6 +291,7 @@ async def send(installation, order_id, runner, receipt, *, dry_run=False, journa
         'environment': 'test', 'merchant': merchant, 'order_id': order_id,
         'session_id': session.session_id, 'purchaser_sha256': sha(email.lower().encode()),
         'items_sha256': sha(json.dumps(envelope['items'], separators=(',', ':'), ensure_ascii=False).encode())}
+    observe('recipient_evidence')
     evidence = runner({'phase': 'evidence', 'env': env, 'envelope': envelope, 'grant': grant,
                        'handler': retained_handler})
     if evidence != {'purchaser_sha256': grant['purchaser_sha256']}:
@@ -284,7 +301,7 @@ async def send(installation, order_id, runner, receipt, *, dry_run=False, journa
         merchant_inputs_sha256=installation.config.get('merchant_inputs_sha256'), projection_verified=True,
         resource_mapping_verified='fulfilment' in installation.config,
         retained_handler_sha256=retained_handler['sha256'])
-    if preflight(installation) != expected:
+    if preflight(installation, observe) != expected:
         raise ValueError('OFF deployment changed before claim')
 
     async def handler(purchase):
@@ -308,17 +325,30 @@ async def send(installation, order_id, runner, receipt, *, dry_run=False, journa
     if dry_run:
         receipt['status'] = 'PLAN_NO_SEND'
     else:
+        observe('native_receipt_dispatch')
         dispatcher = OrderReceiptDispatcher(db, merchant, 'test', {'receipt': handler})
         result = await dispatcher.dispatch(order_id, max_new_claims=1)
         receipt['native_outcome'] = result['receipt']
         receipt['status'] = 'ACCEPTED_NOT_DELIVERED' if result == {'receipt': 'accepted'} else 'HOLD'
         if result == {'receipt': 'accepted'}:
             record_ledger()
+    observe('checkpoint_readback')
     after = installation.post_purchase_fence()
     receipt['checkpoint_unchanged'] = all(after[key] == value for key, value in checkpoint.items())
-    receipt['hosted_off_unchanged'] = preflight(installation) == expected
+    receipt['hosted_off_unchanged'] = preflight(installation, observe) == expected
     if not receipt['checkpoint_unchanged'] or not receipt['hosted_off_unchanged']:
         receipt['status'] = 'HOLD'
+
+
+def failure_category(error):
+    if isinstance(error, (PermissionError, CloudError)) and (
+            isinstance(error, PermissionError) or re.search(r'\bHTTP (401|403)\b', str(error))):
+        return 'access_denied'
+    if isinstance(error, (ValueError, FileNotFoundError)):
+        return 'mismatch'
+    if isinstance(error, OSError) or (isinstance(error, CloudError) and 'unavailable' in str(error)):
+        return 'transport'
+    return 'unclassified'
 
 
 def first_send_order(installation, order_id, confirm_test_order, output, *, runner=local_runner, dry_run=False):
@@ -369,19 +399,23 @@ def first_send_order(installation, order_id, confirm_test_order, output, *, runn
             asyncio.run(send(installation, order_id, runner, receipt,
                 dry_run=dry_run, journal={'fd': fd, 'operation_id': receipt['operation_id'], 'order_id': order_id},
                 record_ledger=ledger_accepted))
-        except Exception:
-            receipt.update(status='HOLD', error='first send stopped; inspect exact-order native ledger; do not retry')
+        except Exception as error:
+            receipt.update(status='HOLD', failure_stage=receipt.get('stage', 'initialization'),
+                           failure_category=failure_category(error),
+                           error='first send stopped; inspect exact-order native ledger; do not retry')
         finally:
             try:
                 if 'reviews_before' not in receipt:
-                    raise ValueError('Reviews before fingerprint unavailable')
-                database = Database(installation.api, installation.db('commerce'), order_id,
-                                    merchant=installation.config['store_key'], dry_run=True)
-                receipt['reviews_after'] = asyncio.run(reviews_fingerprints(
-                    database, installation.config['store_key'], order_id))
-                receipt['reviews_unchanged'] = receipt['reviews_before'] == receipt['reviews_after']
-                if not receipt['reviews_unchanged']:
-                    receipt['status'] = 'HOLD'
+                    receipt.update(status='HOLD', reviews_status=(
+                        'unresolved' if receipt.get('stage') == 'reviews_observation' else 'not_observed'))
+                else:
+                    database = Database(installation.api, installation.db('commerce'), order_id,
+                                        merchant=installation.config['store_key'], dry_run=True)
+                    receipt['reviews_after'] = asyncio.run(reviews_fingerprints(
+                        database, installation.config['store_key'], order_id))
+                    receipt['reviews_unchanged'] = receipt['reviews_before'] == receipt['reviews_after']
+                    if not receipt['reviews_unchanged']:
+                        receipt['status'] = 'HOLD'
             except Exception:
                 receipt.update(status='HOLD', reviews_unchanged=None, reviews_status='unresolved')
             try:

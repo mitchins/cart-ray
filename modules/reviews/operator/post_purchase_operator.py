@@ -136,7 +136,9 @@ class PostPurchaseOperator:
         if not self.state["releases"] or self.state["releases"][-1] != release:
             self.state["releases"].append(release)
 
-    def post_purchase_runtime(self):
+    def post_purchase_runtime(self, *, observe=None):
+        if observe:
+            observe('retained_release')
         if not self.has_post_purchase:
             raise ValueError("this installation has no protected post-purchase configuration")
         if self.api is None:
@@ -147,7 +149,11 @@ class PostPurchaseOperator:
                 or set(deployment.get("versions", {})) != set(self.roles)
                 or self.state["phase"] in ("deploying", "rolling-back")):
             raise ValueError("finish the retained OFF deployment before changing post-purchase delivery")
+        if observe:
+            observe('remote_resource_identity')
         self.assert_resources()
+        if observe:
+            observe('retained_release')
         self.vault()
         build = json.loads((self.directory / "releases" /
                             deployment.get("release_id", deployment["commit"]) / "build.json").read_text())
