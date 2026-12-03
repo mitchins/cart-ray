@@ -207,7 +207,9 @@ export function confirmedCheckoutView(_cleared, receipt, products = []) {
     checkoutLocked: false,
     message: "Your order is confirmed.",
     actionLabel: "Continue shopping",
-    ...(verified ? { receipt: verified, purchasedItems: verified.items.map(item => {
+    ...(verified ? { receipt: verified,
+    ...(verified.order_reference ? { orderReference: verified.order_reference } : {}),
+    purchasedItems: verified.items.map(item => {
       const title = titles.get(item.product_key);
       const label = typeof title === "string" && title.trim() && title.trim() !== item.product_key ? title : "Purchased item";
       return `${label} × ${item.quantity} (${money(item.unit_amount_minor, verified.currency)} each)`;
@@ -267,7 +269,10 @@ function verifiedReceipt(value) {
     keys.add(item.product_key);
     items.push({ product_key: item.product_key, quantity: item.quantity, unit_amount_minor: item.unit_amount_minor });
   }
-  return { currency: value.currency, items };
+  const reference = typeof value.order_reference === "string" && value.order_reference.length === 35 &&
+    /^cr_[a-f0-9]{32}$/.test(value.order_reference)
+    ? value.order_reference : null;
+  return { currency: value.currency, items, ...(reference ? { order_reference: reference } : {}) };
 }
 
 function validSnapshot(value) {
@@ -456,6 +461,12 @@ async function boot() {
       continueShopping.textContent = view.actionLabel;
       continueShopping.hidden = false;
       status.textContent = view.message;
+      if (view.orderReference) {
+        const reference = document.createElement("p");
+        reference.className = "cr-confirmation-reference";
+        reference.textContent = `Order reference: ${view.orderReference}`;
+        status.after(reference);
+      }
       if (view.purchasedItems) {
         const receipt = document.createElement("ul");
         receipt.setAttribute("aria-label", "Purchased items");

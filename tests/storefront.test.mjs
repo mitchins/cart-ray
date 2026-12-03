@@ -99,6 +99,24 @@ test("receipt labels resolve by durable key without exposing keys or replacing a
   }
 });
 
+test("order reference comes only from a confirmed allowlisted receipt, never checkout input", async () => {
+  const reference = "cr_" + "a".repeat(32);
+  const receipt = {...confirmedReceipt, order_reference: reference, access_url: "https://private.test/file"};
+  const fetchResult = state => async () => ({ok: true, json: async () => ({state, receipt})});
+  for (const state of ["pending", "expired"]) {
+    const result = await checkoutStatusDetails({}, "cs_test_receipt", fetchResult(state));
+    assert.deepEqual(result, {state});
+    assert.equal(confirmedCheckoutView(false, result.receipt).orderReference, undefined);
+  }
+  const result = await checkoutStatusDetails({}, "cs_test_receipt", fetchResult("confirmed"));
+  assert.deepEqual(result.receipt, {...confirmedReceipt, order_reference: reference});
+  assert.equal(confirmedCheckoutView(false, result.receipt).orderReference, reference);
+  assert.equal(confirmedCheckoutView(false, confirmedReceipt).orderReference, undefined);
+  for (const value of ["<img src=x>", "customer@example.test", reference + "\n", 42, null]) {
+    assert.equal(confirmedCheckoutView(false, {...confirmedReceipt, order_reference: value}).orderReference, undefined);
+  }
+});
+
 const catalogue = {
   version: "sha256:catalogue",
   products: [
