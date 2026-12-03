@@ -174,6 +174,10 @@ def test_existing_checkout_settlement_produces_one_order_access_with_all_purchas
             "payment_status": "paid", "amount_total_minor": 100, "now": 100}
     assert run(store.confirm_settlement(**args)) is False
     assert run(store.confirm_settlement(**args)) is True
+    receipt = run(store.checkout_receipt(redirect.session_id))
+    assert receipt["order_reference"] == order
+    with pytest.raises(ValueError, match="capability"):
+        run(purchased_resources(db, receipt["order_reference"], "new-store", "test"))
     token = run(issue_order_access(db, "z" * 32, "new-store", "test", order))
     items = run(purchased_resources(db, token, "new-store", "test"))
     assert items == [

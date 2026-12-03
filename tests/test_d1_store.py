@@ -589,6 +589,7 @@ def test_d1_store_confirms_once_and_preserves_the_first_delivery_for_a_reseriali
     assert asyncio.run(store.checkout_status("cs_d1_settlement")) == "confirmed"
     assert asyncio.run(store.checkout_receipt("cs_d1_settlement")) == {
         "currency": "aud",
+        "order_reference": order_id,
         "items": [{"product_key": "TEST-TEMPLATE", "quantity": 1, "unit_amount_minor": 2500}],
     }
     asyncio.run(

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
-import {confirmedCheckoutView} from '../storefront/app.js';
+import {confirmedCheckoutView,orderReferenceElement} from '../storefront/app.js';
 
 // Isolate the shared return renderer without booting catalogue, cart or review flows.
 const source=await readFile(new URL('../examples/gel-theme-pack/src/app.mjs',import.meta.url),'utf8');
@@ -13,7 +13,7 @@ test('GEL shared renderer shows confirmed receipt lines as text, never current c
     {product_key:'<img src=x onerror=alert(1)>',quantity:2,unit_amount_minor:1250},
     {product_key:'RETIRED-PRODUCT',quantity:1,unit_amount_minor:0},
   ]},[{product_key:'RETIRED-PRODUCT',title:'<script>alert("label")</script>'}])};
-  assert.match(result.purchasedItems[1],/^<script>alert\("label"\)<\/script> \(RETIRED-PRODUCT\)/);
+  assert.match(result.purchasedItems[1],/^<script>alert\("label"\)<\/script> × 1 /);
   for(const state of ['confirmed','pending','expired','unavailable']){
     const lists=[];const content={innerHTML:''};const heading={textContent:''};
     const context=vm.createContext({
@@ -48,7 +48,34 @@ test('bare presenter inserts malicious catalogue labels and missing keys only as
   });
   assert.equal(lists.length,1);
   assert.equal(lists[0].children[0].textContent,view.purchasedItems[0]);
-  assert.match(lists[0].children[0].textContent,/^<img src=x onerror=alert\(1\)> \(KNOWN\) × 2 /);
-  assert.match(lists[0].children[1].textContent,/^MISSING × 1 /);
+  assert.match(lists[0].children[0].textContent,/^<img src=x onerror=alert\(1\)> × 2 /);
+  assert.match(lists[0].children[1].textContent,/^Purchased item × 1 /);
   assert.ok(lists[0].children.every(line=>line.innerHTML===undefined));
+});
+
+test('native presenters show a confirmed order reference only as text',async()=>{
+  const reference='cr_'+'a'.repeat(32);
+  for(const state of ['confirmed','pending','expired','unavailable']){
+    const inserted=[];
+    const context=vm.createContext({adapter:{preview:false},location:{pathname:'/purchase-return/',search:''},
+      document:{dispatchEvent(){},createElement(tag){return {tag,setAttribute(){}};}},
+      CustomEvent:class {},icon:()=>'',h:String,url:String,catalogueUrl:()=>'/shop/',
+      $:selector=>selector.includes('button-row')?{before:node=>inserted.push(node)}:{},
+    });
+    await vm.runInContext(`${render}; renderReturn(${JSON.stringify({state,orderReference:reference})})`,context);
+    assert.equal(inserted.length,state==='confirmed'?1:0);
+    if(inserted.length){
+      assert.equal(inserted[0].textContent,'Order reference: '+reference);
+      assert.equal(inserted[0].className,'cr-confirmation-reference');
+      assert.equal(inserted[0].innerHTML,undefined);
+    }
+  }
+  const bare=await readFile(new URL('../storefront/app.js',import.meta.url),'utf8');
+  const block=bare.slice(bare.indexOf('      if (view.orderReference)'),bare.indexOf('      if (view.purchasedItems)'));
+  const inserted=[];
+  vm.runInNewContext(block,{view:{orderReference:reference},orderReferenceElement,status:{after:node=>inserted.push(node)},
+    document:{createElement(tag){return {tag};}}});
+  assert.equal(inserted.length,1);
+  assert.equal(inserted[0].textContent,'Order reference: '+reference);
+  assert.equal(inserted[0].innerHTML,undefined);
 });

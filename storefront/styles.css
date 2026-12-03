@@ -33,6 +33,10 @@ body {
   color: #445349;
 }
 
+.cr-confirmation-reference {
+  overflow-wrap: anywhere;
+}
+
 button {
   cursor: pointer;
   padding: 0.6rem 1rem;

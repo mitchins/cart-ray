@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ def review_invitation_disclosure(*, version=REVIEW_INVITATION_WORDING_VERSION):
 
 
 # Public receipt allowlist: never select buyer data, provider IDs or fulfilment resources.
-_CHECKOUT_RECEIPT_SQL = """SELECT i.product_key, i.quantity, i.unit_amount_minor, o.currency
+_CHECKOUT_RECEIPT_SQL = """SELECT i.product_key, i.quantity, i.unit_amount_minor, o.currency, o.order_id
     FROM checkout_sessions AS s
     JOIN orders AS o USING(order_id)
     JOIN order_items AS i USING(order_id)
@@ -48,7 +49,13 @@ def _checkout_receipt(rows) -> dict | None:
          "unit_amount_minor": row["unit_amount_minor"]}
         for row in rows
     ]
-    return {"currency": rows[0]["currency"], "items": items} if items else None
+    if not items:
+        return None
+    receipt = {"currency": rows[0]["currency"], "items": items}
+    reference = rows[0]["order_id"]
+    if isinstance(reference, str) and re.fullmatch(r"cr_[a-f0-9]{32}", reference):
+        receipt["order_reference"] = reference
+    return receipt
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;

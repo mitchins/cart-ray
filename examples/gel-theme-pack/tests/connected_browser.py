@@ -432,7 +432,8 @@ def main():
                 purchased = page.evaluate(
                     "key=>window.CARTRAY_STOREFRONT.previewCatalogue.products.find(p=>p.product_key===key)", keys[0]
                 )
-                receipt = {"currency": purchased["currency"], "items": [
+                order_reference = 'cr_' + 'a' * 32
+                receipt = {"currency": purchased["currency"], "order_reference": order_reference, "items": [
                     {"product_key": keys[0], "quantity": 2, "unit_amount_minor": 1750}]}
                 page.route("**/checkout-status?*",
                            lambda route: route.fulfill(json={"state": "confirmed", "receipt": receipt}))
@@ -441,6 +442,28 @@ def main():
                 label = page.locator('.cr-confirmation-item').inner_text()
                 check(engine + " confirmation uses title without internal key",
                       purchased['title'] in label and keys[0] not in label and '× 2' in label)
+                check(engine + " confirmation displays authoritative reference as text",
+                      page.locator('.cr-confirmation-reference').inner_text() == 'Order reference: ' + order_reference)
+                original_viewport = page.viewport_size
+                for width in (1440, 390, 320):
+                    page.set_viewport_size({'width': width, 'height': 844})
+                    reference_node = page.locator('.cr-confirmation-reference')
+                    check(engine + f" confirmation reference visible at {width}",
+                          reference_node.count() == 1 and reference_node.is_visible()
+                          and reference_node.inner_text() == 'Order reference: ' + order_reference)
+                    check(engine + f" confirmation reference stays inside its card at {width}",
+                          reference_node.evaluate("""e=>{
+                            const card=e.closest('.cr-checkout-state'),box=card.getBoundingClientRect();
+                            const css=getComputedStyle(card),range=document.createRange();range.selectNodeContents(e);
+                            const left=box.left+parseFloat(css.borderLeftWidth)+parseFloat(css.paddingLeft);
+                            const right=box.right-parseFloat(css.borderRightWidth)-parseFloat(css.paddingRight);
+                            const rects=[...range.getClientRects()];
+                            return rects.length>0&&rects.every(r=>r.left>=left-1&&r.right<=right+1)}"""))
+                    check(engine + f" confirmation reference reflows at {width}",
+                          page.evaluate("document.documentElement.scrollWidth<=innerWidth+1"))
+                    reference_shot = shots / f"connected-{prefix}{engine}-reference-{width}.png"
+                    page.screenshot(path=str(reference_shot), full_page=True)
+                page.set_viewport_size(original_viewport)
                 page.screenshot(path=str(shots / f"connected-{prefix}{engine}-confirmation-label.png"), full_page=True)
                 page.unroute("**/checkout-status?*")
                 page.unroute("**/storefront-config.js", policy_source)
