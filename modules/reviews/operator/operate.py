@@ -2253,8 +2253,9 @@ def main():
                             help='repeat the exact order ID; never a recipient override')
     first_send.add_argument('--dry-run', action='store_true',
                             help='verify the exact-order plan without claims, capabilities or provider sends')
-    first_send.add_argument('--receipt', type=Path, required=True,
-                            help='new absolute protected JSONL operation receipt')
+    from first_send import receipt_basename, validate_receipt_destination
+    first_send.add_argument('--receipt', type=receipt_basename, required=True,
+                            help='new receipt basename under installation-owned first-send-receipts/')
     activation = commands.add_parser(
         "activate", help="explicitly authorize the fixed no-backfill fence and test delivery"
     )
@@ -2272,6 +2273,8 @@ def main():
     request.add_argument("--admin", action="store_true")
     args = parser.parse_args()
     try:
+        if args.command == 'first-send-order':
+            validate_receipt_destination(args.directory, args.receipt)
         args.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (args.directory / ".operator.lock").open("w") as lock:
             os.chmod(lock.name, 0o600)

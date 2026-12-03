@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import stat
 import subprocess
 import sys
 from copy import deepcopy
@@ -24,6 +25,7 @@ SESSION = 'cs_test_exact'
 @pytest.fixture
 def case(deployed, monkeypatch, tmp_path):  # noqa: F811 -- imported pytest fixture
     installation, api, _ = deployed
+    installation.directory.chmod(0o700)  # Explicit private fixture, never repair operator directories in production.
     # Match the installer's actual esbuild artifact shape, not a raw-source impostor.
     bundle = installation.directory / 'releases/first/post-purchase.mjs'
     subprocess.run([os.environ.get('ESBUILD_BINARY', str(subject.ROOT / 'node_modules/.bin/esbuild')),
@@ -78,7 +80,12 @@ def case(deployed, monkeypatch, tmp_path):  # noqa: F811 -- imported pytest fixt
         return original_request(path, method, body)
 
     monkeypatch.setattr(api, 'request', request)
-    monkeypatch.setattr(subject.time, 'sleep', lambda _seconds: None)
+    real_sleep = asyncio.sleep
+
+    async def settle_sleep(seconds):
+        if seconds != subject.SETTLE_SECONDS:
+            await real_sleep(seconds)
+    monkeypatch.setattr(subject.asyncio, 'sleep', settle_sleep)
     metadata = {**projection_metadata(order_id=ORDER, catalogue_version=order.manifest_version,
         items=(CanonicalItem('EP-UAT-171', 1),), nonce='nonce'),
         'cr_kid': installation.config['namespace'], 'cr_signature': 'A' * 86}
@@ -141,7 +148,7 @@ def case(deployed, monkeypatch, tmp_path):  # noqa: F811 -- imported pytest fixt
             raise TimeoutError('accepted acknowledgement journaled but IPC result lost')
         return {'accepted': True, 'provider_reference': 'provider-fixture'}
 
-    receipt_path = tmp_path / 'operation.jsonl'
+    receipt_path = installation.directory / subject.RECEIPT_DIRECTORY / 'operation.jsonl'
     state = installation.state_path.read_bytes()
     vault = installation.vault_path.read_bytes()
     checkpoint = db.execute('SELECT * FROM post_purchase_checkpoint').fetchall()
@@ -162,7 +169,7 @@ def case(deployed, monkeypatch, tmp_path):  # noqa: F811 -- imported pytest fixt
 
 
 def execute(case):
-    return subject.first_send_order(case.installation, ORDER, ORDER, case.receipt_path, runner=case.runner)
+    return subject.first_send_order(case.installation, ORDER, ORDER, case.receipt_path.name, runner=case.runner)
 
 
 def test_exact_order_accepted_is_not_delivery_and_later_drain_does_not_send(case):
@@ -256,7 +263,7 @@ def test_ambiguity_or_crash_keeps_native_claim_and_prevents_retry(case, failure)
         assert final['provider_outcome'] == 'accepted' and final['ledger_outcome'] == 'unresolved'
     count = case.phases.count('send')
     result = subject.first_send_order(case.installation, ORDER, ORDER,
-        case.receipt_path.with_name('retry.jsonl'), runner=case.runner)
+        'retry.jsonl', runner=case.runner)
     assert result['status'] == 'HOLD' and case.phases.count('send') == count
 
 
@@ -271,7 +278,7 @@ def test_concurrent_native_claims_yield_at_most_one_send(case, monkeypatch):
     async def race():
         receipts = [{'status': 'HOLD', 'provider_accepted': False, 'operation_id': char * 32} for char in ('a', 'b')]
         accepted = []
-        fd = os.open(case.receipt_path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = subject.open_receipt(case.installation.directory, case.receipt_path.name)
         try:
             await asyncio.gather(*(subject.send(case.installation, ORDER, case.runner, receipt,
                 journal={'fd': fd, 'operation_id': receipt['operation_id'], 'order_id': ORDER},
@@ -383,7 +390,7 @@ def test_reviews_fingerprint_unavailable_is_unresolved_hold(case, monkeypatch, d
         return original(path, method, body)
     monkeypatch.setattr(case.api, 'request', request)
     result = subject.first_send_order(case.installation, ORDER, None if dry_run else ORDER,
-                                     case.receipt_path, runner=case.runner, dry_run=dry_run)
+                                     case.receipt_path.name, runner=case.runner, dry_run=dry_run)
     assert result['status'] == 'HOLD'
     final = json.loads(case.receipt_path.read_text().splitlines()[-1])
     assert final['reviews_unchanged'] is None and final['reviews_status'] == 'unresolved'
@@ -425,7 +432,7 @@ def test_reviews_all_scoped_fields_are_hashed_with_boundaries_but_never_recorded
                     'AND environment=? AND order_id=?', ('changed-private-reference', case.merchant, 'test', ORDER))
                 case.db.commit()
             return result
-        result = subject.first_send_order(case.installation, ORDER, None, case.receipt_path,
+        result = subject.first_send_order(case.installation, ORDER, None, case.receipt_path.name,
                                          runner=runner, dry_run=True)
         assert result['status'] == 'HOLD' and not case.writes
         final = json.loads(case.receipt_path.read_text().splitlines()[-1])
@@ -443,7 +450,8 @@ def test_reviews_all_scoped_fields_are_hashed_with_boundaries_but_never_recorded
 
 def test_exact_grant_and_exclusive_receipt_required(case):
     with pytest.raises(ValueError, match='matching TEST'):
-        subject.first_send_order(case.installation, ORDER, 'different', case.receipt_path, runner=case.runner)
+        subject.first_send_order(case.installation, ORDER, 'different', case.receipt_path.name, runner=case.runner)
+    case.receipt_path.parent.mkdir(mode=0o700)
     case.receipt_path.write_text('retain')
     with pytest.raises(FileExistsError):
         execute(case)
@@ -483,9 +491,9 @@ def test_cli_wires_only_exact_test_order_grant(case, monkeypatch, capsys):
     monkeypatch.setattr(case.installation, 'first_send_order',
                         lambda *args: calls.append(args) or {'status': 'ACCEPTED_NOT_DELIVERED'})
     monkeypatch.setattr(sys, 'argv', ['operate.py', '--directory', str(case.installation.directory),
-        'first-send-order', '--order', ORDER, '--confirm-test-order', ORDER, '--receipt', str(case.receipt_path)])
+        'first-send-order', '--order', ORDER, '--confirm-test-order', ORDER, '--receipt', case.receipt_path.name])
     operate.main()
-    assert calls == [(ORDER, ORDER, case.receipt_path)]
+    assert calls == [(ORDER, ORDER, case.receipt_path.name)]
     assert json.loads(capsys.readouterr().out) == {'status': 'ACCEPTED_NOT_DELIVERED'}
     assert not case.phases
 
@@ -503,7 +511,7 @@ def test_actual_merchant_csv_tampering_fails_before_claim_even_with_declared_has
 
 
 def test_preflight_pins_the_retained_bundle_and_rejects_changed_artifact_bytes(case):
-    versions, handler = subject.preflight(case.installation)
+    versions, handler, _snapshot = subject.preflight(case.installation)
     path = subject.Path(handler['path'])
     before = path.read_bytes()
     assert versions == case.installation.state['deployment']['versions']
@@ -530,22 +538,17 @@ def test_merchant_snapshot_declared_fingerprint_must_match_retained_build(case):
         case.installation.state['config']['merchant_inputs_sha256'] = original
 
 
-def test_receipt_titles_use_native_printable_whitespace_and_100_character_cap(case, monkeypatch):
-    monkeypatch.setattr(subject, 'receipt_titles',
-                        lambda _installation: {'EP-UAT-171': ' Friendly\t\x00title ' + 'x' * 150})
-    assert execute(case)['provider_accepted']
-    title = case.envelopes[-1]['items'][0]['title']
+def test_receipt_titles_use_native_printable_whitespace_and_100_character_cap():
+    title = subject.purchase_title({'EP-UAT-171': ' Friendly\t\x00title ' + 'x' * 150}, 'EP-UAT-171')
     assert title == ('Friendly title ' + 'x' * 150)[:100]
 
 
-def test_receipt_title_missing_from_verified_metadata_never_exposes_product_key(case, monkeypatch):
-    monkeypatch.setattr(subject, 'receipt_titles', lambda _installation: {})
-    assert execute(case)['provider_accepted']
-    assert case.envelopes[-1]['items'][0]['title'] == 'Purchased item'
+def test_receipt_title_missing_from_verified_metadata_never_exposes_product_key():
+    assert subject.purchase_title({}, 'EP-UAT-171') == subject.PURCHASED_ITEM
 
 
 def test_unicode_receipt_titles_pass_registered_js_verifier_but_changed_titles_fail(case, monkeypatch):
-    monkeypatch.setattr(subject, 'receipt_titles', lambda _installation: {'EP-UAT-171': 'Équipe – Révision'})
+    monkeypatch.setattr(subject, 'purchase_title', lambda _names, _key: 'Équipe – Révision')
     original = case.runner
     checks = []
 
@@ -589,7 +592,7 @@ def test_dry_run_validates_full_plan_without_dispatch_issuance_or_d1_writes(case
         pytest.fail('plan must not dispatch or issue a capability')
     monkeypatch.setattr(subject.OrderReceiptDispatcher, 'dispatch', forbidden)
     monkeypatch.setattr(subject, 'issue_order_access', forbidden)
-    result = subject.first_send_order(case.installation, ORDER, None, case.receipt_path,
+    result = subject.first_send_order(case.installation, ORDER, None, case.receipt_path.name,
                                      runner=case.runner, dry_run=True)
     assert result == {'status': 'PLAN_NO_SEND', 'provider_accepted': False, 'delivered': False}
     assert case.phases == ['verify', 'evidence'] and not case.writes
@@ -605,7 +608,7 @@ def test_dry_run_validates_full_plan_without_dispatch_issuance_or_d1_writes(case
 
 def test_send_without_repeat_grant_is_rejected_even_after_plan(case):
     with pytest.raises(ValueError, match='matching TEST'):
-        subject.first_send_order(case.installation, ORDER, None, case.receipt_path, runner=case.runner)
+        subject.first_send_order(case.installation, ORDER, None, case.receipt_path.name, runner=case.runner)
     assert not case.receipt_path.exists() and not case.phases
 
 
@@ -613,7 +616,7 @@ def test_send_without_repeat_grant_is_rejected_even_after_plan(case):
     ('require_post_purchase_off', 'installation_policy', 'mismatch'),
     ('assert_resources', 'remote_resource_identity', 'access_denied'),
     ('check_post_purchase_release', 'retained_release', 'mismatch'),
-    ('verify_merchant_inputs', 'merchant_inputs', 'mismatch'),
+    ('retained_titles', 'merchant_inputs', 'mismatch'),
     ('check_post_purchase_handoff', 'credential_handoff', 'mismatch'),
     ('check_resource_config_compatibility', 'resource_mapping', 'mismatch'),
     ('check_current_post_purchase_off', 'active_off_bindings', 'transport'),
@@ -633,10 +636,11 @@ def test_early_preflight_failure_records_fixed_diagnostic_without_private_values
     def fail(*_args, **_kwargs):
         raise errors[kind]
 
-    monkeypatch.setattr(case.installation, method, fail)
+    target = subject if method == 'retained_titles' else case.installation
+    monkeypatch.setattr(target, method, fail)
     monkeypatch.setattr(operate, 'Installation', lambda *_args: case.installation)
     monkeypatch.setattr(sys, 'argv', ['operate.py', '--directory', str(case.installation.directory),
-        'first-send-order', '--order', ORDER, '--dry-run', '--receipt', str(case.receipt_path)])
+        'first-send-order', '--order', ORDER, '--dry-run', '--receipt', case.receipt_path.name])
     with pytest.raises(SystemExit) as error:
         operate.main()
     assert error.value.code == 2
@@ -657,9 +661,9 @@ def test_cli_dry_run_does_not_require_send_grant(case, monkeypatch, capsys):
     monkeypatch.setattr(case.installation, 'first_send_order',
                         lambda *args, **kwargs: calls.append((args, kwargs)) or {'status': 'PLAN_NO_SEND'})
     monkeypatch.setattr(sys, 'argv', ['operate.py', '--directory', str(case.installation.directory),
-        'first-send-order', '--order', ORDER, '--dry-run', '--receipt', str(case.receipt_path)])
+        'first-send-order', '--order', ORDER, '--dry-run', '--receipt', case.receipt_path.name])
     operate.main()
-    assert calls == [((ORDER, None, case.receipt_path), {'dry_run': True})]
+    assert calls == [((ORDER, None, case.receipt_path.name), {'dry_run': True})]
     assert json.loads(capsys.readouterr().out) == {'status': 'PLAN_NO_SEND'}
 
 
@@ -669,7 +673,7 @@ def test_cli_unresolved_first_send_exits_nonzero_without_exposing_provider_data(
     result = {'status': 'HOLD', 'provider_accepted': accepted, 'delivered': False}
     monkeypatch.setattr(case.installation, 'first_send_order', lambda *_args, **_kwargs: result)
     monkeypatch.setattr(sys, 'argv', ['operate.py', '--directory', str(case.installation.directory),
-        'first-send-order', '--order', ORDER, '--confirm-test-order', ORDER, '--receipt', str(case.receipt_path)])
+        'first-send-order', '--order', ORDER, '--confirm-test-order', ORDER, '--receipt', case.receipt_path.name])
     with pytest.raises(SystemExit) as error:
         operate.main()
     assert error.value.code == 2
@@ -685,7 +689,7 @@ def test_cli_success_status_must_match_requested_mode(case, monkeypatch, capsys,
     monkeypatch.setattr(operate, 'Installation', lambda *_args: case.installation)
     monkeypatch.setattr(case.installation, 'first_send_order', lambda *_args, **_kwargs: {'status': status})
     args = ['operate.py', '--directory', str(case.installation.directory), 'first-send-order',
-            '--order', ORDER, '--receipt', str(case.receipt_path)]
+            '--order', ORDER, '--receipt', case.receipt_path.name]
     args += ['--dry-run'] if dry_run else ['--confirm-test-order', ORDER]
     monkeypatch.setattr(sys, 'argv', args)
     if success:
@@ -704,7 +708,8 @@ def test_accepted_reference_is_privately_fsynced_before_native_update_or_crash(c
 
     def observe_sync(fd):
         fsync(fd)
-        synced.append(json.loads(case.receipt_path.read_text().splitlines()[-1]))
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            synced.append(json.loads(case.receipt_path.read_text().splitlines()[-1]))
     monkeypatch.setattr(subject.os, 'fsync', observe_sync)
 
     def boundary():
@@ -735,5 +740,202 @@ def test_accepted_reference_is_privately_fsynced_before_native_update_or_crash(c
     assert state['state'] in ('claimed', 'uncertain') and state['provider_reference'] is None
     count = case.phases.count('send')
     assert subject.first_send_order(case.installation, ORDER, ORDER,
-        case.receipt_path.with_name('retry-ack.jsonl'), runner=case.runner)['status'] == 'HOLD'
+        'retry-ack.jsonl', runner=case.runner)['status'] == 'HOLD'
     assert case.phases.count('send') == count
+
+
+@pytest.mark.parametrize('name', ['/absolute.jsonl', '../escape.jsonl', 'child/file.jsonl', 'child\\file.jsonl',
+                                  '.', '..', '', '.hidden.jsonl'])
+def test_receipt_basename_rejected_before_credentials_or_provider(case, monkeypatch, name):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail('invalid destination must not load credentials or call providers')
+    monkeypatch.setattr(operate, 'read_private', forbidden)
+    monkeypatch.setattr(operate, 'Installation', forbidden)
+    monkeypatch.setattr(case.api, 'request', forbidden)
+    monkeypatch.setattr(sys, 'argv', ['operate.py', '--directory', str(case.installation.directory),
+        '--credentials', '/must-not-be-read.json', 'first-send-order', '--order', ORDER,
+        '--dry-run', '--receipt', name])
+    with pytest.raises(SystemExit) as error:
+        operate.main()
+    assert error.value.code == 2
+    assert not case.phases
+    assert not case.stripe_calls
+    assert not case.writes
+
+
+@pytest.mark.parametrize('kind', ['installation_symlink', 'parent_symlink', 'root_symlink', 'file_symlink',
+                                  'root_permissions', 'installation_permissions', 'wrong_owner'])
+def test_receipt_root_rejects_untrusted_destinations_before_any_api(case, monkeypatch, tmp_path, kind):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail('unsafe destination must fail before API/provider work')
+    monkeypatch.setattr(case.api, 'request', forbidden)
+    installation = case.installation
+    root = case.receipt_path.parent
+    outside = tmp_path / 'outside'
+    outside.mkdir(mode=0o700)
+    if kind in ('installation_symlink', 'parent_symlink'):
+        alias = tmp_path / 'alias'
+        target = installation.directory if kind == 'installation_symlink' else installation.directory.parent
+        alias.symlink_to(target, target_is_directory=True)
+        directory = alias if kind == 'installation_symlink' else alias / installation.directory.name
+        installation = SimpleNamespace(directory=directory)
+    elif kind == 'root_symlink':
+        root.symlink_to(outside, target_is_directory=True)
+    elif kind == 'file_symlink':
+        root.mkdir(mode=0o700)
+        target = outside / 'untouched'
+        target.write_text('retain')
+        case.receipt_path.symlink_to(target)
+    elif kind == 'installation_permissions':
+        installation.directory.chmod(0o755)
+    else:
+        root.mkdir(mode=0o755 if kind == 'root_permissions' else 0o700)
+        if kind == 'wrong_owner':
+            original = os.fstat
+            expected = root.stat()
+
+            def changed_owner(fd):
+                info = original(fd)
+                if (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino):
+                    return SimpleNamespace(st_uid=os.geteuid() + 1, st_mode=info.st_mode)
+                return info
+            monkeypatch.setattr(subject.os, 'fstat', changed_owner)
+    with pytest.raises((ValueError, OSError)):
+        subject.first_send_order(installation, ORDER, ORDER, case.receipt_path.name, runner=case.runner)
+    assert not case.phases
+    assert not case.stripe_calls
+    assert not case.writes
+    if kind == 'root_permissions':
+        assert stat.S_IMODE(root.stat().st_mode) == 0o755
+    if kind == 'installation_permissions':
+        assert stat.S_IMODE(installation.directory.stat().st_mode) == 0o755
+        installation.directory.chmod(0o700)
+    if kind == 'file_symlink':
+        assert target.read_text() == 'retain'
+
+
+def test_positive_journal_is_exclusive_private_and_inside_fixed_root(case):
+    assert execute(case)['provider_accepted']
+    assert case.receipt_path.parent == case.installation.directory / subject.RECEIPT_DIRECTORY
+    assert stat.S_IMODE(case.receipt_path.parent.stat().st_mode) == 0o700
+    assert case.receipt_path.parent.stat().st_uid == os.geteuid()
+    assert stat.S_IMODE(case.receipt_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize('kind', ['root_permissions', 'root_symlink', 'final_symlink', 'existing', 'parent_symlink'])
+def test_cli_directory_precheck_precedes_credentials_json_load(case, monkeypatch, tmp_path, kind):
+    root = case.receipt_path.parent
+    directory = case.installation.directory
+    outside = tmp_path / 'outside-cli'
+    outside.mkdir(mode=0o700)
+    if kind == 'root_symlink':
+        root.symlink_to(outside, target_is_directory=True)
+    elif kind == 'parent_symlink':
+        alias = tmp_path / 'parent-alias'
+        alias.symlink_to(directory.parent, target_is_directory=True)
+        directory = alias / directory.name
+    else:
+        root.mkdir(mode=0o755 if kind == 'root_permissions' else 0o700)
+        if kind == 'existing':
+            case.receipt_path.write_text('retain')
+        elif kind == 'final_symlink':
+            case.receipt_path.symlink_to(outside / 'missing')
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail('unsafe CLI directory must not load credentials or inspect providers')
+    monkeypatch.setattr(operate, 'read_private', forbidden)
+    monkeypatch.setattr(operate, 'Installation', forbidden)
+    monkeypatch.setattr(case.api, 'request', forbidden)
+    monkeypatch.setattr(sys, 'argv', ['operate.py', '--directory', str(directory),
+        '--credentials', '/must-not-be-read.json', 'first-send-order', '--order', ORDER,
+        '--dry-run', '--receipt', case.receipt_path.name])
+    with pytest.raises(SystemExit) as error:
+        operate.main()
+    assert error.value.code == 1
+    assert not case.phases
+    assert not case.stripe_calls
+    assert not case.writes
+
+
+def repin_fixture_snapshot(case):
+    """Model independently approved retained bytes, not a runtime override or hash repair."""
+    root = subject.Path(case.installation.config['merchant_inputs'])
+    checksum = subject.tree_hash(root)
+    case.installation.config['merchant_inputs_sha256'] = checksum
+    case.installation.state['config']['merchant_inputs_sha256'] = checksum
+    case.installation.state['deployment']['catalogue_config']['merchant_inputs_sha256'] = checksum
+    path = case.installation.directory / 'releases/first/build.json'
+    build = json.loads(path.read_text())
+    build['merchant_inputs_sha256'] = checksum
+    build['catalogue_config']['merchant_inputs_sha256'] = checksum
+    path.write_text(json.dumps(build))
+
+
+def test_retained_only_reviews_client_drift_passes_first_send_but_latest_validator_rejects(case, monkeypatch):
+    root = subject.Path(case.installation.config['merchant_inputs'])
+    site = root / 'storefront'
+    for dest, source in operate.REVIEW_CLIENT_FILES.items():
+        (site / dest).write_bytes((subject.ROOT / source).read_bytes())
+    (site / 'review').mkdir()
+    for filename, mode in [('index.html', 'review'), ('manage.html', 'manage')]:
+        (site / 'review' / filename).write_text(
+            f'<section data-native-review="{mode}"><div id="content"></div><p id="message"></p>'
+            '<dialog id="confirm-dialog"><button data-dialog-cancel></button>'
+            '<button data-dialog-confirm></button></dialog></section>'
+            '<script type="module" src="/theme/review-presenter.mjs"></script>')
+    reader = site / 'theme/reviews.mjs'
+    reader.write_bytes(reader.read_bytes() + b'\n// approved retained reader, older than the checkout\n')
+    repin_fixture_snapshot(case)
+    for dest, source in {**operate.CORE_CLIENT_FILES, **operate.REVIEW_CLIENT_FILES}.items():
+        same = (site / dest).read_bytes() == (subject.ROOT / source).read_bytes()
+        assert same is (dest != 'theme/reviews.mjs')
+    case.installation.config['reviews_enabled'] = True
+    try:
+        with pytest.raises(ValueError, match='review client differs'):
+            case.installation.verify_merchant_inputs()
+    finally:
+        case.installation.config['reviews_enabled'] = False
+    parsed = []
+    original = subject.parse_retained_titles
+
+    def parse(*args):
+        parsed.append(True)
+        return original(*args)
+    monkeypatch.setattr(subject, 'parse_retained_titles', parse)
+    result = subject.first_send_order(case.installation, ORDER, None, case.receipt_path.name,
+                                     runner=case.runner, dry_run=True)
+    assert result['status'] == 'PLAN_NO_SEND'
+    assert parsed == [True]
+    assert not case.writes
+    assert 'send' not in case.phases
+
+
+@pytest.mark.parametrize('failure', ['file_drift', 'pin_disagreement', 'symlink', 'identity', 'catalogue'])
+def test_retained_snapshot_rejects_drift_unsafe_paths_and_identity_before_claim(case, failure):
+    root = subject.Path(case.installation.config['merchant_inputs'])
+    saved = root.with_name(root.name + '-saved')
+    if failure == 'file_drift':
+        path = root / 'storefront/theme/core-storefront.js'
+        path.write_bytes(path.read_bytes() + b'\n// unauthorized drift\n')
+    elif failure == 'pin_disagreement':
+        case.installation.state['config']['merchant_inputs_sha256'] = '0' * 64
+    elif failure == 'symlink':
+        root.rename(saved)
+        root.symlink_to(saved, target_is_directory=True)
+    elif failure == 'identity':
+        path = root / 'storefront/storefront-config.js'
+        path.write_text(path.read_text().replace('Merchant', 'Wrong merchant'))
+        repin_fixture_snapshot(case)
+    else:
+        path = root / 'commerce/catalogue.csv'
+        path.write_bytes(path.read_bytes() + path.read_bytes().splitlines(keepends=True)[1])
+        repin_fixture_snapshot(case)
+    try:
+        assert execute(case)['status'] == 'HOLD'
+        assert not case.stripe_calls
+        assert not case.phases
+        assert not case.writes
+    finally:
+        if failure == 'symlink':
+            root.unlink()
+            saved.rename(root)

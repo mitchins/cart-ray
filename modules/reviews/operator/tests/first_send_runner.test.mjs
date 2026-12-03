@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash, generateKeyPairSync, sign} from 'node:crypto';
-import {closeSync, mkdtempSync, openSync, readFileSync, rmSync} from 'node:fs';
+import {closeSync, fstatSync, mkdtempSync, openSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test, {after, afterEach} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {run} from '../first_send_runner.mjs';
 
+if (!fstatSync(process.stdout.fd).isFIFO()) {
+  test('registered first-send fixtures execute with a captured OS pipe',()=>{
+    const child=spawnSync('/bin/bash',['-o','pipefail','-c','"$1" "$2" | cat','first-send-fixtures',
+      process.execPath,fileURLToPath(import.meta.url)],{encoding:'utf8',timeout:30000});
+    assert.equal(child.status,0,child.stdout+child.stderr);
+  });
+} else {
 const hash = value => createHash('sha256').update(value).digest('hex');
-// No test isolation: the security check requires a real stdout pipe, not the test harness's socket.
-// node --test --experimental-test-isolation=none modules/reviews/operator/tests/first_send_runner.test.mjs
 const bundleDirectory=mkdtempSync(join(tmpdir(),'cartray-retained-handler-test-'));
 const bundlePath=join(bundleDirectory,'post-purchase.mjs');
 const source=fileURLToPath(new URL('../../../post-purchase/transactional-email/worker.mjs',import.meta.url));
@@ -153,3 +158,4 @@ test('native projection signature verifier adapter uses Ed25519 and rejects alte
   assert.deepEqual(await run(input),{verified:true});
   assert.deepEqual(await run({...input,payload:Buffer.from('changed').toString('base64')}),{verified:false});
 });
+}

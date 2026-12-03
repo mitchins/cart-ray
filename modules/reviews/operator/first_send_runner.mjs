@@ -37,7 +37,8 @@ export async function run(input, fetcher = fetch) {
     && /^[a-f0-9]{64}$/.test(grant.purchaser_sha256));
   requireGrant(envelope?.type === 'order_confirmation' && envelope.environment === 'test'
     && envelope.merchant === grant.merchant && envelope.order_id === grant.order_id && envelope.session_id === grant.session_id
-    && Object.keys(envelope).sort().join(',') === 'access_url,environment,items,merchant,order_id,session_id,type'
+    && Object.keys(envelope).sort((left,right)=>left.localeCompare(right,'en')).join(',')
+      === 'access_url,environment,items,merchant,order_id,session_id,type'
     && hash(JSON.stringify(envelope.items)) === grant.items_sha256);
   let appendEvent;
   if (phase === 'send') {
