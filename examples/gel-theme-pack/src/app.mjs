@@ -54,7 +54,8 @@ function bindCheckout(){
           message('Checking checkout…');renderCheckoutProgress();location.assign(await next);return;
         }catch(retryError){failure=retryError;}
       }
-      message(failure.cartReviewRequired?'Cart quantities have changed. Review your cart before continuing to payment.':
+      message(failure.cartStateUnknown?'Saved cart could not be read. Restore browser storage access and retry.':
+        failure.cartReviewRequired?'Cart quantities have changed. Review your cart before continuing to payment.':
         failure.receiptRecoveryRequired?'Checkout has changed. Review the checkout action before continuing.':
         adapter.attemptPending?'Checkout is currently unavailable. Retry checks the previous checkout.':'Checkout is currently unavailable. Your cart is still here. Please try again.',true);
       renderCheckoutProgress();

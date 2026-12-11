@@ -80,6 +80,18 @@ export async function createAdapter(config) {
     if(changed){revision++;persistCart(storage,catalogue.version,cart,revision);}
     return changed;
   }
+  function readRecoveredCart(){
+    try{
+      const raw=storage?.getItem('cartray.cart.v1');let invalid=false;
+      // Validate one read without allowing the optional-cart loader to remove saved data.
+      const saved=loadPersistedCart({getItem:()=>raw,removeItem:()=>{invalid=true;}},catalogue);
+      if(invalid&&raw!==null&&raw!==undefined)throw new Error('Invalid saved cart.');
+      return saved;
+    }catch{
+      const error=new Error('Saved cart could not be read. Restore browser storage access and retry.');
+      error.cartStateUnknown=true;throw error;
+    }
+  }
   if(!attempt && !attemptReadUnknown && params.get('checkout')!=='complete')reconcileEditableCart();
   let returnResult=null;
   const adapter={
@@ -108,6 +120,7 @@ export async function createAdapter(config) {
       storage=browserStorage();
       if(this.checkoutLocked || !this.checkoutEnabled)throw new Error('Checkout is not available.');
       if(expectedAttemptId!==undefined&&(!receiptOnly||typeof expectedAttemptId!=='string'))throw new Error('Checkout is not available.');
+      const recoveringCart=attemptReadUnknown;
       const permission=this.permissionEnabled?this.state.permission:false;
       // Null is an explicit fresh Checkout; a request ID is the displayed Resume intent.
       const intentId=expectedAttemptId??attempt?.requestId??null;
@@ -129,7 +142,14 @@ export async function createAdapter(config) {
       try{
         refreshAttemptState(this);
         checkIntent();
-        if(!attempt&&reconcileEditableCart()){
+        let cartChanged=false;
+        if(!attempt&&recoveringCart){
+          const saved=readRecoveredCart();
+          cartChanged=saved.revision!==revision||JSON.stringify(cartSnapshot(saved.cart))!==JSON.stringify(cartSnapshot(cart));
+          cart.clear();for(const [key,quantity] of saved.cart)cart.set(key,quantity);revision=saved.revision;
+        }
+        const capChanged=!attempt&&reconcileEditableCart();
+        if(cartChanged||capChanged){
           const error=new Error('Cart quantities changed. Review your cart before continuing to payment.');
           error.cartReviewRequired=true;throw error;
         }
@@ -177,7 +197,8 @@ export async function createAdapter(config) {
         // A 400 is a definitive validation rejection. Network failures, 409
         // in-progress responses and server errors retain the idempotency key.
         if(error.checkoutStatus===400)releaseLegacyAttempt(submittedRequestId);
-        try{refreshAttemptState(this);}catch{ /* Unknown state remains frozen until a successful read. */ }
+        if(error.cartStateUnknown){attemptReadUnknown=true;this.attemptPending=true;}
+        else try{refreshAttemptState(this);}catch{ /* Unknown state remains frozen until a successful read. */ }
         if(error.checkoutStatus===400&&!this.attemptPending)reconcileEditableCart();
         this.checkoutLocked=false;throw error;
       }

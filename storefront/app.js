@@ -755,17 +755,18 @@ async function boot() {
         const checkout = await submit(false);
         window.location.assign(checkout.state ? checkoutRecoveryPath(window.location.pathname, checkout) : checkout.url);
       } catch (error) {
+        let checkoutError = error;
         if (error.receiptOnlyAvailable && window.confirm('Browser access cannot be saved. Continue with receipt-only checkout?')) {
           try {
             const checkout = await submit(true, error.attemptRequestId);
             window.location.assign(checkout.state ? checkoutRecoveryPath(window.location.pathname, checkout) : checkout.url);
             return;
-          } catch { /* Retain this attempt. */ }
+          } catch (retryError) { checkoutError = retryError; }
         }
         checkoutLocked = false;
         renderCart();
-        status.textContent = error.storageRecoveryRequired || error.receiptRecoveryRequired
-          ? error.message : attemptPending ? recoveryMessage() : "Checkout is currently unavailable.";
+        status.textContent = checkoutError.storageRecoveryRequired || checkoutError.receiptRecoveryRequired
+          ? checkoutError.message : attemptPending ? recoveryMessage() : "Checkout is currently unavailable.";
       }
     });
   }

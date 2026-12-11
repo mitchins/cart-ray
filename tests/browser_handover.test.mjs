@@ -170,6 +170,33 @@ test('native definitive checkout rejection restores editable controls',async()=>
   });
 });
 
+test('native receipt-only retry displays its storage-recovery error and can later resume the original request',async()=>{
+  const storage=storageFixture(),setItem=storage.setItem,getItem=storage.getItem,removeItem=storage.removeItem;
+  let failNextRead=false,offeredPayload,posts=0;
+  await withNativeStorefront(storage,async(_url,request)=>{
+    posts++;assert.deepEqual(JSON.parse(request.body),offeredPayload);return response();
+  },async({add,checkout,navigations,elements})=>{
+    await add.listeners.get('click')();
+    storage.setItem=(key,value)=>{
+      if(key===attemptKey){offeredPayload??=JSON.parse(value).payload;throw Error('writes unavailable');}
+      return setItem(key,value);
+    };
+    storage.getItem=key=>{
+      if(key===attemptKey&&failNextRead){failNextRead=false;throw Error('cleanup readback unavailable');}
+      return getItem(key);
+    };
+    storage.removeItem=key=>{removeItem(key);if(key===attemptKey)failNextRead=true;};
+    window.confirm=()=>true;
+    await checkout.listeners.get('click')();
+    assert.equal(posts,0);assert.deepEqual(navigations,[]);
+    assert.match(elements.get('#status').textContent,/Restore browser storage access and retry/);
+    assert.equal(checkout.textContent,'Resume checkout');
+    storage.setItem=setItem;storage.getItem=getItem;storage.removeItem=removeItem;
+    await checkout.listeners.get('click')();
+    assert.equal(posts,1);assert.deepEqual(navigations,[result.checkout_url]);
+  });
+});
+
 test('a durable attempt retired by another tab cannot survive in the original tab cache',async()=>{
   const storage=storageFixture();
   await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
