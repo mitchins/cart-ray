@@ -90,6 +90,31 @@ def test_persisted_replay_and_original_deadline_are_stable(purchase, monkeypatch
     assert p.db.conn.execute("SELECT count(*) FROM order_access").fetchone()[0] == 1
 
 
+def test_pending_exchange_cannot_become_eligible_after_its_deadline(purchase, monkeypatch):
+    p = purchase
+    clock = [86499]
+    issuer_calls = []
+    monkeypatch.setattr("cartray.order_access.time.time", lambda: clock[0])
+
+    async def settle_then_issue(*args, **kwargs):
+        # Reproduce settlement racing between the context/deadline check and
+        # issuance. Pending context must be rejected before reaching this point.
+        issuer_calls.append(True)
+        clock[0] = 86501
+        await p.store.confirm_settlement(
+            order_id=p.order, session_id=p.redirect.session_id, event_id="evt_late_browser",
+            payload={"id": "evt_late_browser"}, payload_sha256="sha256:local",
+            payment_status="paid", amount_total_minor=2500, now=clock[0],
+        )
+        return await issue_order_access(*args, **kwargs)
+
+    monkeypatch.setattr("cartray.order_access.issue_order_access", settle_then_issue)
+    with pytest.raises(ValueError, match="order unavailable"):
+        run(exchange_browser_proof(p.db, KEY, "merchant", "test", p.payload))
+    assert issuer_calls == []
+    assert p.db.conn.execute("SELECT count(*) FROM order_access").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("field,value", [
     ("proof", "invalid"), ("proof", "x" * 2049), ("verifier", "A" * 43),
     ("verifier", VERIFIER + "="), ("verifier", VERIFIER[:-1] + "_"),
@@ -126,7 +151,7 @@ def test_even_a_signed_wrong_scope_is_denied(purchase, scope):
 
 
 @pytest.mark.parametrize("preexisting", [False, True])
-@pytest.mark.parametrize("missing", ["event", "installation", "empty", "invalid", "revoked", "settlement", "expired"])
+@pytest.mark.parametrize("missing", ["event", "installation", "invalid", "revoked", "settlement", "expired"])
 def test_authorization_is_mandatory_even_for_existing_access(purchase, preexisting, missing):
     p = purchase
     confirm(p)
@@ -141,11 +166,11 @@ def test_authorization_is_mandatory_even_for_existing_access(purchase, preexisti
         ).fetchall():
             conn.execute(f'DROP TRIGGER "{name}"')
         conn.execute("DELETE FROM post_purchase_installation")
-    elif missing in {"empty", "invalid"}:
+    elif missing == "invalid":
         # Simulate a legacy malformed snapshot; normal store writes cannot mutate entitlements.
         for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='order_items'"):
             conn.execute(f'DROP TRIGGER "{name}"')
-        conn.execute("UPDATE order_items SET fulfilment_resources_json=?", ("[]" if missing == "empty" else '[""]',))
+        conn.execute("UPDATE order_items SET fulfilment_resources_json=?", ('[""]',))
     elif missing == "revoked":
         conn.execute("UPDATE order_access SET revoked_at=102")
     else:
@@ -162,12 +187,119 @@ def test_authorization_is_mandatory_even_for_existing_access(purchase, preexisti
         assert conn.execute("SELECT count(*) FROM order_access").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_empty_resource_orders_keep_legacy_access_but_cannot_exchange_browser_proof(purchase, preexisting):
+    p = purchase
+    confirm(p)
+    token = run(issue_order_access(p.db, KEY, "merchant", "test", p.order)) if preexisting else None
+    # Model a valid legacy snapshot with no downloadable resources. Empty lists
+    # were accepted before browser handover; normal snapshots remain immutable.
+    for name, in p.db.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='order_items'"
+    ).fetchall():
+        p.db.conn.execute(f'DROP TRIGGER "{name}"')
+    p.db.conn.execute("UPDATE order_items SET fulfilment_resources_json='[]'")
+
+    with pytest.raises(ValueError, match="order access unavailable"):
+        exchange(p)
+    assert p.db.conn.execute("SELECT count(*) FROM order_access").fetchone()[0] == int(preexisting)
+    legacy_token = run(issue_order_access(p.db, KEY, "merchant", "test", p.order))
+    assert token is None or token == legacy_token
+    assert run(purchased_resources(p.db, legacy_token, "merchant", "test")) == [
+        {"product_key": "TEST-TEMPLATE", "quantity": 1, "resources": []}
+    ]
+    assert p.db.conn.execute("SELECT count(*) FROM order_access").fetchone()[0] == 1
+
+
 @pytest.mark.parametrize("value", ["", "x", "A" * 44, "A" * 42 + "B", 42, [], {}])
 def test_model_rejects_noncanonical_challenge(value):
-    with pytest.raises(CheckoutValidationError):
-        CheckoutRequest.from_payload({"checkout_request_id": "test", "manifest_version": "test",
+    with pytest.raises(CheckoutValidationError, match="invalid browser challenge"):
+        CheckoutRequest.from_payload({"checkout_request_id": "test", "manifest_version": "sha256:" + "a" * 64,
                                       "items": [{"product_key": "TEST-TEMPLATE", "quantity": 1}],
                                       "browser_challenge": value})
+
+
+def test_model_accepts_canonical_challenge():
+    request = CheckoutRequest.from_payload({
+        "checkout_request_id": "test", "manifest_version": "sha256:" + "a" * 64,
+        "items": [{"product_key": "TEST-TEMPLATE", "quantity": 1}], "browser_challenge": CHALLENGE,
+    })
+    assert request.browser_challenge == CHALLENGE
+
+
+@pytest.mark.parametrize("store_type", ["sqlite", "d1"])
+def test_legacy_creation_and_retry_do_not_read_browser_handover_context(fixture_catalogue, store_type):
+    db = MockD1Database()
+    for migration in sorted((Path(__file__).parents[1] / "migrations").glob("*.sql")):
+        db.conn.executescript(migration.read_text())
+    store = SqliteOrderStore(db.conn) if store_type == "sqlite" else D1OrderStore(db)
+    gateway = FakePaymentGateway()
+    service = CheckoutService(fixture_catalogue, store, gateway)
+
+    async def unavailable(_):
+        raise OSError("optional handover context read unavailable")
+
+    store.browser_handover_context = unavailable
+    request = CheckoutRequest("legacy-without-proof", fixture_catalogue.version,
+                              (CanonicalItem("TEST-TEMPLATE", 1),))
+    redirect = run(service.checkout(request))
+    assert run(service.checkout(request)) == redirect
+    assert redirect.browser_proof is None
+    assert len(gateway.requests) == 1
+    assert db.conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
+    db.conn.close()
+
+
+@pytest.mark.parametrize("configuration", [
+    {"browser_access_key": "too-short"}, {"browser_access_key": 42},
+    {"merchant_id": None}, {"merchant_id": "merchant with spaces"}, {"environment": None},
+])
+def test_invalid_optional_proof_configuration_preserves_redirect_and_retry(
+    fixture_catalogue, configuration, capsys
+):
+    store = SqliteOrderStore.in_memory()
+    gateway = FakePaymentGateway()
+    service = replace(CheckoutService(fixture_catalogue, store, gateway,
+                                     browser_access_key=KEY, merchant_id="merchant"), **configuration)
+    request = CheckoutRequest("optional-proof", fixture_catalogue.version,
+                              (CanonicalItem("TEST-TEMPLATE", 1),), browser_challenge=CHALLENGE)
+    redirect = run(service.checkout(request))
+    assert redirect.browser_proof is None
+    assert run(service.checkout(request)) == redirect
+    assert capsys.readouterr().out.splitlines() == [
+        "Browser handover unavailable: invalid order-access configuration",
+        "Browser handover unavailable: invalid order-access configuration",
+    ]
+    # Repairing configuration recovers a proof for the persisted attempt rather
+    # than creating another session or changing its original fingerprint.
+    repaired = replace(service, browser_access_key=KEY, merchant_id="merchant", environment="test")
+    recovered = run(repaired.checkout(request))
+    assert recovered.session_id == redirect.session_id and recovered.url == redirect.url
+    assert recovered.browser_proof
+    assert len(gateway.requests) == 1
+    assert store.connection.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
+    store.connection.close()
+
+
+@pytest.mark.parametrize("key,merchant,environment", [
+    ("too-short", "merchant", "test"), (42, "merchant", "test"),
+    (KEY, None, "test"), (KEY, "merchant with spaces", "test"), (KEY, "merchant", None),
+])
+def test_invalid_optional_configuration_does_not_open_the_exchange(purchase, key, merchant, environment):
+    confirm(purchase)
+    with pytest.raises(ValueError):
+        run(exchange_browser_proof(purchase.db, key, merchant, environment, purchase.payload, now=102))
+    assert purchase.db.conn.execute("SELECT count(*) FROM order_access").fetchone()[0] == 0
+
+
+def test_challenged_retry_keeps_persisted_context_failures_visible(purchase):
+    async def unavailable(_):
+        raise OSError("handover context read unavailable")
+
+    purchase.store.browser_handover_context = unavailable
+    with pytest.raises(OSError, match="handover context read unavailable"):
+        run(purchase.service.checkout(purchase.request))
+    assert len(purchase.gateway.requests) == 1
 
 
 @pytest.mark.parametrize("store_type", ["sqlite", "d1"])
@@ -315,3 +447,4 @@ def test_checkout_response_adds_only_optional_proof_and_is_not_cacheable(purchas
                                "browser_proof": p.redirect.browser_proof}
     assert response_headers["Cache-Control"] == "no-store"
     assert VERIFIER not in raw
+

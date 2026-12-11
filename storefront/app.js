@@ -2,9 +2,11 @@ const CART_STORAGE_KEY = "cartray.cart.v1";
 const PENDING_CHECKOUT_STORAGE_KEY = "cartray.pending-checkout.v1";
 const CHECKOUT_SESSION_ID_RE = /^cs_[A-Za-z0-9_]+$/;
 const RETURN_POLL_DELAYS_MS = [0, 1_000, 2_000, 4_000, 8_000, 15_000];
+const BROWSER_RECOVERY_TIMEOUT_MS = 5_000;
 const attemptLocks = new Map();
 const volatileStores = new WeakMap();
 const noStorageAttempts = new Map();
+const persistedAttempts = new WeakSet();
 
 function attemptsFor(storage) {
   if (!storage) return noStorageAttempts;
@@ -25,6 +27,11 @@ function saveReadback(storage, key, value) {
   if (!storage) throw new Error("Browser storage is unavailable.");
   storage.setItem(key, raw);
   if (storage.getItem(key) !== raw) throw new Error("Browser storage could not be verified.");
+}
+
+function saveBrowserAttempt(storage, key, attempt) {
+  saveReadback(storage, key, attempt);
+  persistedAttempts.add(attempt);
 }
 
 function browserValue(bytes) {
@@ -61,6 +68,11 @@ function readBrowserAttempt(configuration, storage) {
       throw new Error("A previous checkout needs receipt recovery.");
     }
     if (!attempt || saved.checkout || attempt.payload?.checkout_request_id !== saved.payload.checkout_request_id) attempt = saved;
+    persistedAttempts.add(attempt);
+  } else if (attempt && persistedAttempts.has(attempt)) {
+    // Another tab can retire shared state without touching this tab's cache.
+    attemptsFor(storage).delete(key);
+    attempt = null;
   }
   return { attempt: attempt ?? null, durable };
 }
@@ -84,10 +96,10 @@ export async function finishBrowserAttempt(configuration, storage, sessionId) {
   } catch { return false; } // Receipt recovery must not depend on optional browser coordination.
 }
 
-async function reconcileKnownCheckout(configuration, storage, attempt, fetchImpl) {
+async function reconcileKnownCheckout(configuration, storage, attempt, fetchImpl, deadlineMs = BROWSER_RECOVERY_TIMEOUT_MS) {
   const sessionId = attempt?.checkout?.sessionId;
-  if (!validSessionId(sessionId)) return null;
-  const result = await checkoutStatusDetails(configuration, sessionId, fetchImpl);
+  if (!validSessionId(sessionId)) return attempt ? { state: null, requestId: attempt.payload.checkout_request_id } : null;
+  const result = await checkoutStatusBeforeDeadline(configuration, sessionId, fetchImpl, deadlineMs);
   if (result?.state === "expired") {
     retireBrowserAttempt(configuration, storage, sessionId, attempt.payload.checkout_request_id);
     consumePendingCheckout(storage, sessionId);
@@ -95,9 +107,9 @@ async function reconcileKnownCheckout(configuration, storage, attempt, fetchImpl
   return { ...result, state: result?.state ?? null, sessionId, requestId: attempt.payload.checkout_request_id };
 }
 
-export async function reconcileBrowserAttempt(configuration, storage, fetchImpl = fetch) {
+export async function reconcileBrowserAttempt(configuration, storage, fetchImpl = fetch, deadlineMs = BROWSER_RECOVERY_TIMEOUT_MS) {
   return withAttemptLock(attemptKey(configuration), () =>
-    reconcileKnownCheckout(configuration, storage, loadBrowserAttempt(configuration, storage), fetchImpl));
+    reconcileKnownCheckout(configuration, storage, loadBrowserAttempt(configuration, storage), fetchImpl, deadlineMs));
 }
 
 export function checkoutRecoveryPath(pathname, checkout) {
@@ -105,19 +117,21 @@ export function checkoutRecoveryPath(pathname, checkout) {
   return `${path}?checkout=complete&session_id=${encodeURIComponent(checkout.sessionId)}`;
 }
 
-export async function exchangeBrowserHandover(configuration, storage, sessionId, fetchImpl = fetch) {
+export async function exchangeBrowserHandover(configuration, storage, sessionId, fetchImpl = fetch, deadlineMs = BROWSER_RECOVERY_TIMEOUT_MS) {
   try {
     const record = JSON.parse(storage?.getItem(handoverKey(configuration, sessionId)) || "null");
     if (!record || record.sessionId !== sessionId || !/^[A-Za-z0-9_-]{43}$/.test(record.verifier) ||
         typeof record.proof !== "string" || record.proof.length > 2048) return null;
-    const response = await fetchImpl(`${configuration.apiBaseUrl}/checkout-access`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
-      body: JSON.stringify({ session_id: sessionId, verifier: record.verifier, proof: record.proof }),
-    });
-    if (!response.ok) return null;
-    const result = await response.json();
-    return typeof result.path === "string" && /^\/(?:[A-Za-z0-9_-]+\/)*order-access#token=[A-Za-z0-9_-]{43}$/.test(result.path)
-      ? result.path : null;
+    return await withRequestDeadline(async signal => {
+      const response = await fetchImpl(`${configuration.apiBaseUrl}/checkout-access`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store", signal,
+        body: JSON.stringify({ session_id: sessionId, verifier: record.verifier, proof: record.proof }),
+      });
+      if (!response.ok) return null;
+      const result = await response.json();
+      return typeof result.path === "string" && /^\/(?:[A-Za-z0-9_-]+\/)*order-access#token=[A-Za-z0-9_-]{43}$/.test(result.path)
+        ? result.path : null;
+    }, deadlineMs);
   } catch { return null; }
 }
 
@@ -242,13 +256,18 @@ export async function startCheckout(configuration, payload, fetchImpl = fetch) {
     ...(result.browser_proof ? { proof: result.browser_proof } : {}) };
 }
 
-export async function createCheckoutAndStorePending({ configuration, catalogueVersion, cart, revision, requestId, storage, fetchImpl, reviewInvitationOptIn = undefined, reviewInvitationWordingVersion = undefined, receiptOnly = false, legacyAttempt = false }) {
+export async function createCheckoutAndStorePending({ configuration, catalogueVersion, cart, revision, requestId, storage, fetchImpl, reviewInvitationOptIn = undefined, reviewInvitationWordingVersion = undefined, receiptOnly = false, legacyAttempt = false, expectedRequestId = undefined }) {
   const key = attemptKey(configuration);
   const volatileAttempts = attemptsFor(storage);
   const submittedCart = new Map(cart);
   const submittedRevision = revision;
   return withAttemptLock(key, async () => {
     let { attempt, durable } = readBrowserAttempt(configuration, storage);
+    if (expectedRequestId !== undefined && attempt?.payload.checkout_request_id !== expectedRequestId) {
+      const error = new Error("The previous checkout changed. Reload to recover its receipt before starting another.");
+      error.receiptRecoveryRequired = true;
+      throw error;
+    }
     if (attempt?.checkout) {
       const status = await reconcileKnownCheckout(configuration, storage, attempt, fetchImpl);
       if (status.state === "confirmed" || status.state === "expired") return status;
@@ -281,7 +300,7 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       volatileAttempts.set(key, attempt);
     }
     if (attempt.phase === "prepared") {
-      try { saveReadback(storage, key, attempt); durable = true; } catch {
+      try { saveBrowserAttempt(storage, key, attempt); durable = true; } catch {
         if (!receiptOnly) {
           const error = new Error("Browser access cannot be saved. Continue with receipt-only checkout?");
           error.receiptOnlyAvailable = true;
@@ -294,9 +313,10 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       attempt.phase = "submitted";
       // A failed pre-POST write is not an ambiguous purchase. No request has been sent yet.
       if (durable || attempt.verifier) {
-        try { saveReadback(storage, key, attempt); } catch (error) {
+        try { saveBrowserAttempt(storage, key, attempt); } catch {
           attempt.phase = "prepared";
-          error.receiptOnlyAvailable = true;
+          const error = new Error("Browser checkout state could not be saved. Restore browser storage access and retry.");
+          error.storageRecoveryRequired = true;
           throw error;
         }
       }
@@ -318,7 +338,7 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       saveReadback(storage, handoverKey(configuration, checkout.sessionId),
         { sessionId: checkout.sessionId, verifier: attempt.verifier, proof: checkout.proof });
     }
-    if (durable || attempt.verifier) saveReadback(storage, key, attempt);
+    if (durable || attempt.verifier) saveBrowserAttempt(storage, key, attempt);
     storePendingCheckout(storage, checkout, catalogueVersion, submittedCart, submittedRevision);
     return checkout;
   });
@@ -494,6 +514,10 @@ function delay(milliseconds) {
 }
 
 async function checkoutStatusBeforeDeadline(configuration, sessionId, fetchImpl, millisecondsRemaining) {
+  return withRequestDeadline(signal => checkoutStatusDetails(configuration, sessionId, fetchImpl, signal), millisecondsRemaining);
+}
+
+async function withRequestDeadline(action, millisecondsRemaining) {
   if (millisecondsRemaining <= 0) return null;
   const controller = new AbortController();
   let timeoutId;
@@ -504,7 +528,7 @@ async function checkoutStatusBeforeDeadline(configuration, sessionId, fetchImpl,
     }, millisecondsRemaining);
   });
   try {
-    return await Promise.race([checkoutStatusDetails(configuration, sessionId, fetchImpl, controller.signal), timeout]);
+    return await Promise.race([action(controller.signal), timeout]);
   } finally {
     clearTimeout(timeoutId);
   }
@@ -566,6 +590,7 @@ async function boot() {
   let checkoutLocked = returning.checkout === "complete";
   let attemptPending = false;
   let attemptReadUnknown = false;
+  let pendingRequestId;
   const checkoutLabel = checkoutButton.textContent;
   const addButtons = [];
 
@@ -574,6 +599,7 @@ async function boot() {
       const attempt = configuration.checkoutEnabled ? loadBrowserAttempt(configuration, storage) : null;
       attemptPending = Boolean(attempt);
       attemptReadUnknown = false;
+      pendingRequestId = attempt?.payload.checkout_request_id;
       if (attempt && reviewInvitationOptIn) reviewInvitationOptIn.checked = attempt.payload.review_invitation_opt_in === true;
     } catch {
       attemptPending = true;
@@ -661,6 +687,7 @@ async function boot() {
   if (configuration.checkoutEnabled) {
     checkoutButton.addEventListener("click", async () => {
       if (checkoutLocked || checkoutButton.disabled) return;
+      const resumeRequestId = pendingRequestId;
       checkoutLocked = true;
       renderCart();
       const submit = receiptOnly => {
@@ -672,7 +699,8 @@ async function boot() {
           catalogueVersion: attempt?.catalogueVersion ?? catalogue.version,
           cart: attempt ? new Map(attempt.items) : cart,
           revision: attempt?.revision ?? revision,
-          requestId: attempt?.payload.checkout_request_id ?? checkoutRequestId(),
+          requestId: resumeRequestId ?? attempt?.payload.checkout_request_id ?? checkoutRequestId(),
+          expectedRequestId: resumeRequestId ?? attempt?.payload.checkout_request_id,
           reviewInvitationOptIn: configuration.reviewInvitationsEnabled ? reviewInvitationOptIn?.checked === true : undefined,
           storage,
           receiptOnly,
@@ -691,7 +719,8 @@ async function boot() {
         }
         checkoutLocked = false;
         renderCart();
-        status.textContent = attemptPending ? recoveryMessage() : "Checkout is currently unavailable.";
+        status.textContent = error.storageRecoveryRequired || error.receiptRecoveryRequired
+          ? error.message : attemptPending ? recoveryMessage() : "Checkout is currently unavailable.";
       }
     });
   }

@@ -78,7 +78,8 @@ async def exchange_browser_proof(db, secret, merchant, environment, payload, *, 
             raise ValueError
         result = await db.prepare("""SELECT o.order_id,o.request_fingerprint,o.created_at,s.external_session_id
             FROM orders o JOIN checkout_sessions s USING(order_id)
-            WHERE o.order_id=? AND s.external_session_id=?""").bind(order, session).all()
+            WHERE o.order_id=? AND s.external_session_id=? AND s.settlement_state='confirmed'""") \
+            .bind(order, session).all()
         rows = _results(result)
         now = time.time() if now is None else now
         if (len(rows) != 1 or rows[0]["request_fingerprint"] != fingerprint
@@ -86,7 +87,7 @@ async def exchange_browser_proof(db, secret, merchant, environment, payload, *, 
             raise ValueError
     except (ValueError, TypeError, UnicodeError) as error:
         raise ValueError("order unavailable") from error
-    return await issue_order_access(db, secret, merchant, environment, order)
+    return await issue_order_access(db, secret, merchant, environment, order, require_resources=True)
 
 
 _RESOURCE_CONFIG_LIMIT = 65536
@@ -183,7 +184,9 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
-async def issue_order_access(db, secret: str, merchant: str, environment: str, order_id: str) -> str:
+async def issue_order_access(
+    db, secret: str, merchant: str, environment: str, order_id: str, *, require_resources: bool = False
+) -> str:
     """Idempotently issue only for a confirmed purchase; never reactivate revocation."""
     token = _capability(secret, merchant, environment, order_id)
     digest = _digest(token)
@@ -193,7 +196,11 @@ async def issue_order_access(db, secret: str, merchant: str, environment: str, o
         AND EXISTS (SELECT 1 FROM outbox o WHERE o.order_id=i.order_id AND o.event_type='OrderConfirmed')
         AND EXISTS (SELECT 1 FROM post_purchase_installation WHERE singleton=1 AND merchant_id=? AND environment=?)
         """).bind(order_id, merchant, environment).all()
-    _resource_items(_results(entitlement))
+    items = _resource_items(_results(entitlement))
+    # Keep legacy access to valid empty snapshots; only browser handover needs
+    # downloadable resources before it may issue a capability.
+    if require_resources and not any(item["resources"] for item in items):
+        raise ValueError("order access unavailable")
     await db.prepare("""INSERT OR IGNORE INTO order_access(merchant,environment,order_id,token_digest)
         SELECT ?,?,?,? WHERE EXISTS (
           SELECT 1 FROM checkout_sessions s JOIN outbox o ON o.order_id=s.order_id
@@ -238,8 +245,6 @@ def _resource_items(rows):
         ):
             raise ValueError("invalid purchased resources")
         items.append({"product_key": row["product_key"], "quantity": row["quantity"], "resources": resources})
-    if not any(item["resources"] for item in items):
-        raise ValueError("order access unavailable")
     return items
 
 
@@ -308,3 +313,4 @@ async def resolve_configured_resource(resource_id, resources, bindings):
         return {"status": "file", "body": obj.body, "filename": config.get("filename", "download"),
                 "mime_type": config.get("mime_type", "application/octet-stream")}
     return {"status": "unavailable"}
+

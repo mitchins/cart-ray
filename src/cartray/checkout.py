@@ -67,6 +67,8 @@ class CheckoutService:
             order = self._reconstruct_order(request, requested_items, fingerprint)
         start = await self.store.start_or_load(order, nonce=uuid4().hex)
         if start.redirect is not None:
+            if request.browser_challenge is None:
+                return start.redirect
             return await self._persisted_redirect(start.order_id, fingerprint, request.browser_challenge)
         if start.order_id != order.order_id:
             order = await self.store.load_order(start.order_id)
@@ -86,6 +88,8 @@ class CheckoutService:
         )
         redirect = await self.gateway.create_checkout(spec)
         await self.store.attach_redirect(start.order_id, redirect)
+        if request.browser_challenge is None:
+            return redirect
         return await self._persisted_redirect(start.order_id, fingerprint, request.browser_challenge)
 
     async def _persisted_redirect(self, order_id, fingerprint, challenge):
@@ -94,7 +98,12 @@ class CheckoutService:
             raise RuntimeError("checkout redirect unavailable")
         proof = None
         if challenge is not None and self.browser_access_key is not None:
-            proof = browser_proof(self.browser_access_key, self.merchant_id, self.environment, row, challenge)
+            try:
+                proof = browser_proof(self.browser_access_key, self.merchant_id, self.environment, row, challenge)
+            except ValueError:
+                # Optional access configuration must not strand a persisted checkout.
+                # No proof is returned; the exchange independently fails closed.
+                print("Browser handover unavailable: invalid order-access configuration")
         return CheckoutRedirect(row["external_session_id"], row["redirect_url"], proof)
 
     def _reconstruct_order(
@@ -163,3 +172,4 @@ def checkout_success_url(configured_url: str) -> str:
         raise RuntimeError("CartRay success URL must not define session_id")
     separator = "&" if parsed.query else ""
     return urlunparse(parsed._replace(query=f"{parsed.query}{separator}session_id={{CHECKOUT_SESSION_ID}}"))
+

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCheckoutAndStorePending, exchangeBrowserHandover, loadBrowserAttempt,
-  persistCart, processCheckoutReturn, reconcileBrowserAttempt } from '../storefront/app.js';
+  persistCart, processCheckoutReturn, reconcileBrowserAttempt, finishBrowserAttempt } from '../storefront/app.js';
 
 const configuration = { checkoutEnabled: true, apiBaseUrl: 'https://native.test/cartray' };
 const catalogue = { version: 'test-v1', products: [{product_key:'A', max_quantity:5}] };
@@ -168,6 +168,92 @@ test('native definitive checkout rejection restores editable controls',async()=>
     assert.equal(add.disabled,false);assert.equal(permission.disabled,false);assert.equal(checkout.disabled,false);
     assert.equal(checkout.textContent,'Checkout');
   });
+});
+
+test('a durable attempt retired by another tab cannot survive in the original tab cache',async()=>{
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const handover=storage.getItem(handoverKey);
+  const otherTab=await import(`../storefront/app.js?retiring-tab=${crypto.randomUUID()}`);
+  assert.equal(await otherTab.finishBrowserAttempt(configuration,storage,result.session_id),true);
+  assert.equal(loadBrowserAttempt(configuration,storage),null);
+  assert.equal(storage.getItem(handoverKey),handover);
+  await createCheckoutAndStorePending(options(storage,{requestId:'checkout_later_explicit_purchase',fetchImpl:async(_url,request)=>{
+    assert.equal(JSON.parse(request.body).checkout_request_id,'checkout_later_explicit_purchase');
+    return response({...result,session_id:'cs_test_later'});
+  }}));
+});
+
+for(const removal of ['before click','while acquiring lock'])test(`native Resume cannot recreate an attempt retired ${removal}`,async()=>{
+  const storage=storageFixture();persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  await withNativeStorefront(storage,async()=>assert.fail('retired Resume must not make any request'),async({checkout,elements,navigations})=>{
+    assert.equal(checkout.textContent,'Resume checkout');
+    if(removal==='before click')storage.removeItem(attemptKey);
+    else navigator.locks.request=async(_key,action)=>{storage.removeItem(attemptKey);return action();};
+    const setItem=storage.setItem;let writes=0;
+    storage.setItem=(key,value)=>{writes++;setItem(key,value);};
+    await checkout.listeners.get('click')();
+    assert.equal(writes,0);assert.equal(storage.getItem(attemptKey),null);assert.deepEqual(navigations,[]);
+    assert.match(elements.get('#status').textContent,/Reload to recover its receipt/);
+  });
+});
+
+test('an expected attempt cannot resume a different shared checkout',async()=>{
+  const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const original=storage.getItem(attemptKey);
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{expectedRequestId:'checkout_other',
+    fetchImpl:async()=>assert.fail('must reject mismatched ownership before reconciliation')})),/previous checkout changed/);
+  assert.equal(storage.getItem(attemptKey),original);
+});
+
+for(const stall of ['fetch','body'])test(`status ${stall} timeout releases the attempt lock without retiring the order`,{timeout:1000},async()=>{
+  const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  let signal;
+  const reconciliation=reconcileBrowserAttempt(configuration,storage,async(_url,request)=>{
+    signal=request.signal;
+    return stall==='fetch'?new Promise(()=>{}):{ok:true,json:()=>new Promise(()=>{})};
+  },5);
+  const retirement=finishBrowserAttempt(configuration,storage,result.session_id);
+  const [status,retired]=await Promise.all([reconciliation,retirement]);
+  assert.equal(status.state,null);assert.equal(status.sessionId,result.session_id);
+  assert.equal(signal.aborted,true);assert.equal(retired,true,'only the queued explicit retirement consumes the attempt');
+  assert.ok(storage.getItem(handoverKey));
+});
+
+for(const stall of ['fetch','body'])test(`native confirmed receipt survives a stalled access ${stall}`,async t=>{
+  const storage=storageFixture();persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const handover=storage.getItem(handoverKey);let signal;
+  t.mock.timers.enable({apis:['setTimeout']});
+  await withNativeStorefront(storage,async(url,request)=>{
+    if(url.endsWith('/checkout-status?session_id='+result.session_id))return response({state:'confirmed',
+      receipt:{currency:'aud',items:[{product_key:'A',quantity:1,unit_amount_minor:100}]}});
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);signal=request.signal;
+    return stall==='fetch'?new Promise(()=>{}):{ok:true,json:()=>new Promise(()=>{})};
+  },async({elements,root})=>{
+    assert.ok(signal,'the exchange must have begun before advancing its deadline');
+    t.mock.timers.tick(5000);await new Promise(setImmediate);
+    assert.equal(signal.aborted,true);assert.equal(elements.get('#status').textContent,'Your order is confirmed.');
+    assert.ok(root.children.some(node=>node.attributes['aria-label']==='Purchased items'));
+    assert.equal(root.children.some(node=>node.textContent==='Access your purchase'),false);
+    assert.equal(storage.getItem(handoverKey),handover);
+  },`?checkout=complete&session_id=${result.session_id}`);
+});
+
+test('failed submitted-state persistence requires storage recovery without offering a broken receipt-only fallback',async()=>{
+  const storage=storageFixture(), setItem=storage.setItem;let posts=0;
+  storage.setItem=(key,value)=>{
+    if(key===attemptKey&&JSON.parse(value).phase==='submitted')throw Error('cannot persist submitted phase');
+    setItem(key,value);
+  };
+  const opts=options(storage,{fetchImpl:async()=>{posts++;return response();}});
+  for(const receiptOnly of [false,true])await assert.rejects(createCheckoutAndStorePending({...opts,receiptOnly}),
+    error=>error.storageRecoveryRequired===true&&error.receiptOnlyAvailable!==true);
+  assert.equal(posts,0);assert.equal(JSON.parse(storage.getItem(attemptKey)).phase,'prepared');
+  storage.setItem=setItem;
+  await createCheckoutAndStorePending(opts);assert.equal(posts,1);
+  assert.ok(JSON.parse(storage.getItem(attemptKey)).payload.browser_challenge,'recovery does not silently downgrade the attempt');
 });
 
 test('exchange sends only the persisted handover wire contract as a JSON POST',async()=>{

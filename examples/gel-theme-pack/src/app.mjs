@@ -24,16 +24,23 @@ function quantityControls(p){
 }
 function renderCart(){
   const lines=adapter.getCart(); counts();
-  if(!lines.length){$('#content').innerHTML=emptyCart();return;}
+  if(!lines.length){
+    if(!adapter.attemptPending){$('#content').innerHTML=emptyCart();return;}
+    $('#content').innerHTML=`<section class="empty-state"><h2>Check your previous checkout.</h2><p>Your current cart is empty. Resume the earlier checkout to check its status or continue payment.</p><button type="button" class="button" id="checkout" ${!adapter.checkoutEnabled||adapter.checkoutLocked?'disabled':''}>Resume previous checkout →</button></section>`;
+    bindCheckout();return;
+  }
   $('#content').innerHTML=`<div class="cart-layout"><div><ul class="cart-lines">${lines.map(p=>`<li class="cart-line"><img src="${h(image(p))}" alt="" width="106" height="104"><div><h2><a href="${h(productUrl(p))}">${h(p.title)}</a></h2><p class="muted small">${h(p.category)} · ${price(p)} each</p>${quantityControls(p)}<button class="text-button remove" type="button" data-remove="${h(p.product_key)}" ${adapter.checkoutLocked||adapter.attemptPending?'disabled':''}>Remove <span class="sr-only">${h(p.title)}</span></button></div><p class="line-price">${amount(p.amount_minor*p.quantity,p.currency)}</p></li>`).join('')}</ul><a class="text-link" href="${h(catalogueUrl())}">← Continue shopping</a></div><aside class="order-summary" aria-labelledby="summary-title"><h2 id="summary-title">Order summary</h2><div class="summary-row"><span>Items (${adapter.count()})</span><span>${amount(adapter.subtotal())}</span></div><p class="muted small">Your final total is confirmed at secure checkout.</p><div class="summary-row total"><span>Subtotal</span><span>${amount(adapter.subtotal())}</span></div>${adapter.permissionEnabled?`<label class="permission" id="review-invitation-choice"><input type="checkbox" id="review-invitation-opt-in" ${adapter.state.permission?'checked':''} ${adapter.checkoutLocked||adapter.attemptPending?'disabled':''}><span>${h(adapter.permissionWording||"I'm happy to receive invitations to review products I purchase.")}<br><span class="muted">Optional. You can unsubscribe at any time.</span></span></label>`:''}<button type="button" class="button wide" id="checkout" ${!adapter.checkoutEnabled||adapter.checkoutLocked?'disabled':''}>${adapter.preview?'Preview secure checkout':'Continue to secure payment'} →</button>${adapter.attemptPending?'<p class="muted small">A checkout may already have started. Retry to resume the same request.</p>':''}<p class="payment-note">${icon('lock')} ${adapter.preview?'Simulation only · nothing will be charged':'Payment handled by Stripe'}</p></aside></div>`;
   $('#review-invitation-opt-in')?.addEventListener('change',e=>adapter.setPermission(e.target.checked));
+  bindCheckout();
+}
+function bindCheckout(){
   $('#checkout').addEventListener('click',async()=>{
     if(busy)return; busy=true;$('#checkout').disabled=true;
-    try{const next=await adapter.checkout();location.assign(next);}catch(error){
+    try{const next=adapter.checkout();if(!adapter.preview)renderCart();location.assign(await next);}catch(error){
       if(error.receiptOnlyAvailable && globalThis.confirm?.('Browser access cannot be saved. Continue with receipt-only checkout?')){
-        try{location.assign(await adapter.checkout({receiptOnly:true}));return;}catch{ /* Keep the attempt for retry. */ }
+        try{const next=adapter.checkout({receiptOnly:true});renderCart();location.assign(await next);return;}catch{ /* Keep the attempt for retry. */ }
       }
-      message('Checkout is currently unavailable. Your cart is still here. Retry resumes the same checkout.',true);renderCart();
+      message(adapter.attemptPending?'Checkout is currently unavailable. Retry checks the previous checkout.':'Checkout is currently unavailable. Your cart is still here. Please try again.',true);renderCart();
     }finally{busy=false;}
   });
 }
@@ -206,3 +213,4 @@ boot().catch(()=>{
   const content=$('#content');if(content)content.innerHTML='<section class="panel"><h2>The store is temporarily unavailable.</h2><p>Please reload or contact the store. No payment has been started by this page.</p></section>';
   $$('[data-add],#checkout').forEach(b=>b.disabled=true);announce('The store is currently unavailable. Please try again.');
 });
+
