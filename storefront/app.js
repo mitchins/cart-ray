@@ -564,9 +564,30 @@ async function boot() {
   let revision = restored.revision;
   const returning = returnDetails(window.location);
   let checkoutLocked = returning.checkout === "complete";
+  let attemptPending = false;
+  let attemptReadUnknown = false;
+  const checkoutLabel = checkoutButton.textContent;
   const addButtons = [];
 
+  function refreshAttemptState() {
+    try {
+      const attempt = configuration.checkoutEnabled ? loadBrowserAttempt(configuration, storage) : null;
+      attemptPending = Boolean(attempt);
+      attemptReadUnknown = false;
+      if (attempt && reviewInvitationOptIn) reviewInvitationOptIn.checked = attempt.payload.review_invitation_opt_in === true;
+    } catch {
+      attemptPending = true;
+      attemptReadUnknown = true;
+    }
+  }
+
+  function recoveryMessage() {
+    if (attemptReadUnknown) return "Browser checkout state could not be read. Restore browser storage access and reload before retrying.";
+    return "A previous checkout may still be open. Select Resume checkout to retry the same request.";
+  }
+
   function renderCart() {
+    refreshAttemptState();
     cartElement.replaceChildren();
     for (const product of catalogue.products) {
       const quantity = cart.get(product.product_key);
@@ -575,11 +596,18 @@ async function boot() {
       line.textContent = `${product.title} × ${quantity}`;
       cartElement.append(line);
     }
-    checkoutButton.disabled = checkoutLocked || !configuration.checkoutEnabled || cart.size === 0;
-    for (const add of addButtons) add.disabled = checkoutLocked;
+    checkoutButton.disabled = checkoutLocked || attemptReadUnknown || !configuration.checkoutEnabled || (!attemptPending && cart.size === 0);
+    checkoutButton.textContent = attemptReadUnknown ? "Check previous checkout" : attemptPending ? "Resume checkout" : checkoutLabel;
+    for (const add of addButtons) add.disabled = checkoutLocked || attemptPending;
+    if (reviewInvitationOptIn) reviewInvitationOptIn.disabled = checkoutLocked || attemptPending;
   }
 
   function updateCart(product) {
+    refreshAttemptState();
+    if (checkoutLocked || attemptPending) {
+      renderCart();
+      return;
+    }
     addToCart(cart, product);
     revision += 1;
     persistCart(storage, catalogue.version, cart, revision);
@@ -628,19 +656,23 @@ async function boot() {
   }
   status.textContent = configuration.checkoutEnabled ? "" : "Preview catalogue: cart interactions are enabled; checkout is disabled.";
   renderCart();
+  if (attemptPending && returning.checkout !== "complete") status.textContent = recoveryMessage();
 
   if (configuration.checkoutEnabled) {
     checkoutButton.addEventListener("click", async () => {
+      if (checkoutLocked || checkoutButton.disabled) return;
       checkoutLocked = true;
       renderCart();
       const submit = receiptOnly => {
         storage = browserStorage();
+        const attempt = loadBrowserAttempt(configuration, storage);
         return createCheckoutAndStorePending({
           configuration,
-          catalogueVersion: catalogue.version,
-          cart,
-          revision,
-          requestId: checkoutRequestId(),
+          // Resume the frozen request without replacing a newer cart from another tab.
+          catalogueVersion: attempt?.catalogueVersion ?? catalogue.version,
+          cart: attempt ? new Map(attempt.items) : cart,
+          revision: attempt?.revision ?? revision,
+          requestId: attempt?.payload.checkout_request_id ?? checkoutRequestId(),
           reviewInvitationOptIn: configuration.reviewInvitationsEnabled ? reviewInvitationOptIn?.checked === true : undefined,
           storage,
           receiptOnly,
@@ -658,15 +690,15 @@ async function boot() {
           } catch { /* Retain this attempt. */ }
         }
         checkoutLocked = false;
-        status.textContent = "Checkout is currently unavailable.";
         renderCart();
+        status.textContent = attemptPending ? recoveryMessage() : "Checkout is currently unavailable.";
       }
     });
   }
 
   if (returning.checkout === "cancelled") {
-    status.textContent = cancelledCheckoutView().message;
-    window.history.replaceState(null, "", window.location.pathname);
+    status.textContent = attemptPending ? recoveryMessage() : cancelledCheckoutView().message;
+    if (!attemptPending) window.history.replaceState(null, "", window.location.pathname);
   }
   if (returning.checkout === "complete") {
     status.textContent = "Confirming your order…";
@@ -730,3 +762,4 @@ async function boot() {
 }
 
 if (typeof document !== "undefined" && !document.querySelector('[data-cartray-presenter="gel"]')) boot();
+
