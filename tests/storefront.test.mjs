@@ -231,7 +231,10 @@ test("production checkout posts exactly the trusted browser payload", async () =
   });
 
   assert.deepEqual(checkout, { url: "https://checkout.stripe.test/session", sessionId: "cs_test_1" });
-  assert.deepEqual(request, [
+  const { signal, ...wireRequest } = request[1];
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual([request[0], wireRequest], [
     "https://api.test.invalid/checkout",
     {
       method: "POST",

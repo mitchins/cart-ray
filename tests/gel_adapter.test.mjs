@@ -30,6 +30,167 @@ test('connected quantity, configured permission and runtime price authority',asy
   adapter.add('ACORN-KIT');adapter.quantity('ACORN-KIT',99);assert.equal(adapter.count(),3);
   assert.equal(adapter.quantity('ACORN-KIT',NaN),false);adapter.quantity('ACORN-KIT',0);assert.equal(adapter.count(),0);
 });
+function browserRecord(requestId='checkout_'+'b'.repeat(32),quantity=2){
+  return {catalogueVersion:catalogue.version,revision:7,items:[['ACORN-KIT',quantity]],phase:'submitted',
+    payload:{checkout_request_id:requestId,manifest_version:catalogue.version,items:[{product_key:'ACORN-KIT',quantity}],review_invitation_opt_in:true,review_invitation_wording_version:'review-invitation-v2'},
+    checkout:{sessionId:'cs_test_other_tab',url:'https://checkout.stripe.com/other-tab'}};
+}
+for(const unreadable of [false,true])test(`startup refreshes an attempt discovered while reconciliation waits${unreadable?' and freezes failed readback':''}`,async()=>{
+  const {storage}=setup();const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+  const cartBytes=JSON.stringify({catalogueVersion:catalogue.version,revision:7,items:[['ACORN-KIT',2]]});storage.setItem('cartray.cart.v1',cartBytes);
+  const read=storage.getItem;let deny=false;
+  storage.getItem=name=>{if(deny&&name==='cartray.checkout-attempt.v1')throw Error('readback unavailable');return read(name);};
+  globalThis.fetch=async url=>{if(String(url).endsWith('/catalogue'))return {ok:true,json:async()=>catalogue};deny=unreadable;return {ok:true,json:async()=>({state:'pending'})};};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+  Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>{storage.setItem(key,JSON.stringify(browserRecord()));return action();}}},configurable:true});
+  try{
+    const adapter=await createAdapter({...presentation,catalogue:{products:[{...presentation.catalogue.products[0],cart_quantity_limit:1}]}});
+    assert.equal(adapter.attemptPending,true);assert.equal(adapter.count(),2);assert.equal(adapter.add('ACORN-KIT'),false);
+    assert.equal(storage.getItem('cartray.cart.v1'),cartBytes);
+    if(!unreadable)assert.equal(adapter.state.permission,true);
+  }finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
+});
+for(const timing of ['before-click','during-reconciliation','during-core-lock'])test(`fresh Checkout does not adopt another tab's browser attempt appearing ${timing}`,async()=>{
+  const {storage}=setup();const adapter=await createAdapter(presentation);adapter.add('ACORN-KIT');
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+  const otherRecord=browserRecord(undefined,timing==='during-core-lock'?1:2);
+  if(timing==='during-core-lock')otherRecord.revision=1;
+  const other=JSON.stringify(otherRecord);
+  const cartBytes=storage.getItem('cartray.cart.v1');let posts=0;
+  globalThis.fetch=async(_url,request)=>{if(request?.method==='POST'){posts++;throw Error('no replacement POST');}return {ok:true,json:async()=>({state:'pending'})};};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');let locks=0;
+  if(timing==='before-click')storage.setItem(key,other);
+  else Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>{if(++locks===(timing==='during-reconciliation'?1:2))storage.setItem(key,other);return action();}}},configurable:true});
+  try{
+    await assert.rejects(adapter.checkout());
+    assert.equal(posts,0);assert.equal(storage.getItem(key),other);assert.equal(storage.getItem('cartray.cart.v1'),cartBytes);
+    assert.equal(adapter.attemptPending,true);assert.equal(adapter.checkoutLocked,false);
+    assert.equal(await adapter.checkout(),'https://checkout.stripe.com/other-tab','a separate explicit Resume may use the newly displayed attempt');
+    assert.equal(posts,0);assert.equal(storage.getItem('cartray.cart.v1'),cartBytes);
+  }finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
+});
+for(const replacement of [false,true])test(`displayed legacy retry cannot become a new request when its record is ${replacement?'replaced':'removed'}`,async()=>{
+  const {storage}=setup();const requestId='checkout_'+'a'.repeat(32);
+  const snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+  storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));
+  const legacy={...snapshot,requestId,permission:true,wordingVersion:'review-invitation-v2'};
+  storage.setItem('cartray.checkout-attempt.v1',JSON.stringify(legacy));const adapter=await createAdapter(presentation);
+  const next=replacement?JSON.stringify({...legacy,requestId:'checkout_'+'c'.repeat(32)}):null;
+  if(next)storage.setItem('cartray.checkout-attempt.v1',next);else storage.removeItem('cartray.checkout-attempt.v1');
+  let posts=0;globalThis.fetch=async()=>{posts++;return {ok:true,json:async()=>({session_id:'cs_test_unwanted',checkout_url:'https://checkout.stripe.com/unwanted'})};};
+  await assert.rejects(adapter.checkout());assert.equal(posts,0);assert.equal(storage.getItem('cartray.checkout-attempt.v1'),next);
+});
+for(const migratedQuantity of [1,2])test(`displayed legacy request permits only a matching same-ID browser migration (${migratedQuantity} item units)`,async()=>{
+  const {storage}=setup();const requestId='checkout_'+'a'.repeat(32);
+  const snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+  storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));
+  storage.setItem('cartray.checkout-attempt.v1',JSON.stringify({...snapshot,requestId,permission:true,wordingVersion:'review-invitation-v2'}));
+  const adapter=await createAdapter(presentation),record=browserRecord(requestId,migratedQuantity);record.revision=1;
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+  storage.setItem(key,JSON.stringify(record));storage.removeItem('cartray.checkout-attempt.v1');
+  let posts=0;globalThis.fetch=async(_url,request)=>{if(request?.method==='POST')posts++;return {ok:true,json:async()=>({state:'pending'})};};
+  if(migratedQuantity===1)assert.equal(await adapter.checkout(),record.checkout.url);
+  else await assert.rejects(adapter.checkout(),/previous checkout|changed/i);
+  assert.equal(posts,0);assert.equal(storage.getItem('cartray.cart.v1'),JSON.stringify(snapshot));
+});
+test('same-ID migration cannot rewrite the original displayed legacy contract to match a newer live cart',async()=>{
+  const {storage}=setup(),requestId='checkout_'+'a'.repeat(32);
+  const original={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]],requestId,permission:true,wordingVersion:'review-invitation-v2'};
+  const newerCart=JSON.stringify({catalogueVersion:catalogue.version,revision:2,items:[['ACORN-KIT',2]]});
+  storage.setItem('cartray.cart.v1',newerCart);storage.setItem('cartray.checkout-attempt.v1',JSON.stringify(original));
+  const adapter=await createAdapter(presentation),record=browserRecord(requestId,2);record.revision=2;delete record.checkout;
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl),bytes=JSON.stringify(record);
+  storage.setItem(key,bytes);storage.removeItem('cartray.checkout-attempt.v1');let posts=0;
+  globalThis.fetch=async()=>{posts++;return {ok:true,json:async()=>({session_id:'cs_test_wrong_migration',checkout_url:'https://checkout.stripe.com/wrong-migration'})};};
+  await assert.rejects(adapter.checkout(),/previous checkout|changed/i);
+  assert.equal(posts,0);assert.equal(storage.getItem(key),bytes);assert.equal(storage.getItem('cartray.cart.v1'),newerCart);
+});
+for(const explicitVersion of [false,true])test(`legacy ${explicitVersion?'explicit':'effective fallback'} wording is frozen across same-ID browser migration`,async()=>{
+  for(const migratedVersion of ['review-invitation-v2','review-invitation-v3']){
+    const {storage}=setup();window.CARTRAY_STOREFRONT.reviewInvitationWordingVersion='review-invitation-v2';
+    const requestId='checkout_'+'a'.repeat(32),snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+    storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));
+    storage.setItem('cartray.checkout-attempt.v1',JSON.stringify({...snapshot,requestId,permission:true,...(explicitVersion?{wordingVersion:'review-invitation-v2'}:{})}));
+    const adapter=await createAdapter(presentation),record=browserRecord(requestId,1);record.revision=1;delete record.checkout;
+    record.payload.review_invitation_wording_version=migratedVersion;
+    const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl),bytes=JSON.stringify(record);
+    storage.setItem(key,bytes);storage.removeItem('cartray.checkout-attempt.v1');let sent;
+    globalThis.fetch=async(_url,request)=>{sent=JSON.parse(request.body);return {ok:true,json:async()=>({session_id:'cs_test_legacy_wording',checkout_url:'https://checkout.stripe.com/legacy-wording'})};};
+    if(migratedVersion==='review-invitation-v2'){
+      assert.equal(await adapter.checkout(),'https://checkout.stripe.com/legacy-wording');
+      assert.equal(sent.checkout_request_id,requestId);assert.equal(sent.review_invitation_wording_version,'review-invitation-v2');assert.equal(sent.browser_challenge,undefined);
+    }else{
+      await assert.rejects(adapter.checkout(),/previous checkout|changed/i);assert.equal(sent,undefined);assert.equal(storage.getItem(key),bytes);
+    }
+  }
+});
+test('legacy missing-version retry pins its effective wording before an asynchronous settings change',async()=>{
+  const {storage}=setup();window.CARTRAY_STOREFRONT.reviewInvitationWordingVersion='review-invitation-v2';
+  const requestId='checkout_'+'a'.repeat(32),snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+  storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));storage.setItem('cartray.checkout-attempt.v1',JSON.stringify({...snapshot,requestId,permission:true}));
+  const adapter=await createAdapter(presentation),previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');let sent;
+  Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>{window.CARTRAY_STOREFRONT.reviewInvitationWordingVersion='review-invitation-v3';return action();}}},configurable:true});
+  globalThis.fetch=async(_url,request)=>{sent=JSON.parse(request.body);return {ok:true,json:async()=>({session_id:'cs_test_legacy_frozen',checkout_url:'https://checkout.stripe.com/legacy-frozen'})};};
+  try{
+    await adapter.checkout();assert.equal(sent.checkout_request_id,requestId);assert.equal(sent.review_invitation_wording_version,'review-invitation-v2');assert.equal(sent.browser_challenge,undefined);
+  }finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
+});
+for(const modernPrepared of [false,true])test(`${modernPrepared?'modern prepared':'pre-upgrade legacy'} request ${modernPrepared?'permits':'rejects'} a same-ID migration with a browser challenge`,async()=>{
+  const {storage}=setup(),requestId='checkout_'+'a'.repeat(32),snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+  storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));
+  storage.setItem('cartray.checkout-attempt.v1',JSON.stringify({...snapshot,requestId,permission:true,wordingVersion:'review-invitation-v2',...(modernPrepared?{nativeHandover:true}:{})}));
+  const adapter=await createAdapter(presentation),record=browserRecord(requestId,1);record.revision=1;delete record.checkout;
+  const verifier=crypto.getRandomValues(new Uint8Array(32));record.verifier=Buffer.from(verifier).toString('base64url');
+  record.payload.browser_challenge=Buffer.from(await crypto.subtle.digest('SHA-256',verifier)).toString('base64url');
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl),bytes=JSON.stringify(record);storage.setItem(key,bytes);storage.removeItem('cartray.checkout-attempt.v1');
+  let sent;globalThis.fetch=async(_url,request)=>{sent=JSON.parse(request.body);return {ok:true,json:async()=>({session_id:'cs_test_challenged_migration',checkout_url:'https://checkout.stripe.com/challenged',browser_proof:'public-proof'})};};
+  if(modernPrepared){
+    assert.equal(await adapter.checkout(),'https://checkout.stripe.com/challenged');assert.equal(sent.checkout_request_id,requestId);assert.equal(sent.browser_challenge,record.payload.browser_challenge);
+  }else{
+    await assert.rejects(adapter.checkout(),/previous checkout|changed/i);assert.equal(sent,undefined);assert.equal(storage.getItem(key),bytes);
+  }
+});
+for(const flipFlag of [false,true])test(`outgoing legacy request retains its original receipt-only classification${flipFlag?' after a same-ID nativeHandover flag flip':''}`,async()=>{
+  const {storage}=setup(),requestId='checkout_'+'a'.repeat(32),snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+  const legacy={...snapshot,requestId,permission:true,wordingVersion:'review-invitation-v2'};
+  storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));storage.setItem('cartray.checkout-attempt.v1',JSON.stringify(legacy));
+  const adapter=await createAdapter(presentation);
+  if(flipFlag)storage.setItem('cartray.checkout-attempt.v1',JSON.stringify({...legacy,nativeHandover:true}));
+  let sent;globalThis.fetch=async(_url,request)=>{sent=JSON.parse(request.body);return {ok:true,json:async()=>({session_id:'cs_test_legacy_classification',checkout_url:'https://checkout.stripe.com/legacy-classification'})};};
+  assert.equal(await adapter.checkout(),'https://checkout.stripe.com/legacy-classification');
+  assert.deepEqual(sent,{checkout_request_id:requestId,review_invitation_opt_in:true,review_invitation_wording_version:'review-invitation-v2',manifest_version:catalogue.version,items:[{product_key:'ACORN-KIT',quantity:1}]});
+});
+for(const replacement of [false,true])test(`legacy ownership changes inside the submission lock retain the selected request and ${replacement?'preserve the replacement':'do not invent an ID'}`,async()=>{
+  const {storage}=setup(),requestId='checkout_'+'a'.repeat(32);
+  const snapshot={catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]};
+  const legacy={...snapshot,requestId,permission:true,wordingVersion:'review-invitation-v2'};
+  storage.setItem('cartray.cart.v1',JSON.stringify(snapshot));storage.setItem('cartray.checkout-attempt.v1',JSON.stringify(legacy));
+  const adapter=await createAdapter(presentation),next=replacement?JSON.stringify({...legacy,requestId:'checkout_'+'b'.repeat(32)}):null;
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');let locks=0,payload;
+  Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>{
+    if(++locks===2){if(next)storage.setItem('cartray.checkout-attempt.v1',next);else storage.removeItem('cartray.checkout-attempt.v1');}
+    return action();
+  }}},configurable:true});
+  globalThis.fetch=async(_url,request)=>{payload=JSON.parse(request.body);return {ok:true,json:async()=>({session_id:'cs_test_legacy_original',checkout_url:'https://checkout.stripe.com/legacy-original'})};};
+  try{
+    assert.equal(await adapter.checkout(),'https://checkout.stripe.com/legacy-original');
+    assert.deepEqual(payload,{checkout_request_id:requestId,review_invitation_opt_in:true,review_invitation_wording_version:'review-invitation-v2',manifest_version:catalogue.version,items:[{product_key:'ACORN-KIT',quantity:1}]});
+    assert.equal(storage.getItem('cartray.checkout-attempt.v1'),next);
+  }finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
+});
+test('storage recovery applies editable caps and requires a new confirmation before checkout',async()=>{
+  const {storage}=setup();storage.setItem('cartray.cart.v1',JSON.stringify({catalogueVersion:catalogue.version,revision:7,items:[['ACORN-KIT',2]]}));
+  const read=storage.getItem;let deny=true;
+  storage.getItem=name=>{if(deny&&name==='cartray.checkout-attempt.v1')throw Error('storage unavailable');return read(name);};
+  const adapter=await createAdapter({...presentation,catalogue:{products:[{...presentation.catalogue.products[0],cart_quantity_limit:1}]}});
+  assert.equal(adapter.count(),2);assert.equal(adapter.attemptPending,true);deny=false;
+  const payloads=[];globalThis.fetch=async(_url,request)=>{payloads.push(JSON.parse(request.body));return {ok:true,json:async()=>({session_id:'cs_test_capped',checkout_url:'https://checkout.stripe.com/capped'})};};
+  await assert.rejects(adapter.checkout(),error=>error.cartReviewRequired===true);
+  assert.equal(payloads.length,0);assert.equal(adapter.count(),1);assert.equal(adapter.checkoutLocked,false);assert.equal(adapter.attemptPending,false);
+  assert.equal(JSON.parse(storage.getItem('cartray.cart.v1')).revision,8);
+  assert.equal(await adapter.checkout(),'https://checkout.stripe.com/capped');
+  assert.deepEqual(payloads[0].items,[{product_key:'ACORN-KIT',quantity:1}]);
+});
 test('checkout freezes the clicked cart and permission before waiting for reconciliation',async()=>{
   const {storage}=setup();const adapter=await createAdapter(presentation);
   adapter.add('ACORN-KIT');adapter.setPermission(true);
@@ -161,7 +322,7 @@ test('GEL empty-cart presenter exposes and locks the previous-checkout action wh
   const content={set innerHTML(value){html=value;button=html.includes('id="checkout"')?{disabled:/id="checkout" disabled/.test(html),addEventListener:(_name,fn)=>{button.click=fn;}}:null;}};
   const context=vm.createContext({adapter,busy:false,counts(){},h:String,catalogueUrl:()=>'/shop/',
     $:selector=>selector==='#content'?content:selector==='#checkout'?button:null,
-    location:{assign:url=>navigations.push(url)},message:()=>assert.fail('recovery should succeed')});
+    location:{assign:url=>navigations.push(url)},message:(_text,isError)=>assert.notEqual(isError,true,'recovery should succeed')});
   vm.runInContext(`${render};renderCart();`,context);
   assert.match(html,/Your current cart is empty/);assert.match(html,/Resume previous checkout/);
   assert.doesNotMatch(html,/Subtotal/);assert.equal(button.disabled,false);
@@ -169,6 +330,44 @@ test('GEL empty-cart presenter exposes and locks the previous-checkout action wh
   release();await resolving;assert.deepEqual(navigations,['https://checkout.stripe.com/original']);
   adapter.attemptPending=false;adapter.checkoutLocked=false;vm.runInContext('renderCart()',context);
   assert.equal(button,null);assert.match(html,/Your cart is empty/);
+});
+test('GEL Resume preserves keyboard recovery focus across pending and failure renders',async()=>{
+  const source=await readFile(new URL('../examples/gel-theme-pack/src/app.mjs',import.meta.url),'utf8');
+  const render=source.slice(source.indexOf('function emptyCart()'),source.indexOf('function checkoutPreview()'));
+  const body={},document={activeElement:body};let html='',button,release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const status={textContent:'',focus(){document.activeElement=this;}};
+  const adapter={preview:false,attemptPending:true,checkoutEnabled:true,checkoutLocked:false,getCart:()=>[],count:()=>1,subtotal:()=>100,
+    async checkout(){this.checkoutLocked=true;await gate;this.checkoutLocked=false;throw Error('temporary failure');}};
+  const content={set innerHTML(value){html=value;if(document.activeElement===button)document.activeElement=body;
+    button=html.includes('id="checkout"')?{disabled:/id="checkout" disabled/.test(html),focus(){document.activeElement=this;},addEventListener:(_name,fn)=>{button.click=fn;}}:null;}};
+  const context=vm.createContext({adapter,document,busy:false,counts(){},h:String,catalogueUrl:()=>'/shop/',image:()=>'/item.png',productUrl:()=>'/products/item/',price:()=>'$1',amount:()=>'$1',icon:()=>'',
+    $:selector=>selector==='#content'?content:selector==='#checkout'?button:selector==='#message'?status:null,
+    location:{assign:()=>assert.fail('failed checkout must not navigate')},message:text=>{status.textContent=text;}});
+  vm.runInContext(`${render};renderCart();`,context);button.focus();const original=button;
+  const resolving=button.click(),pendingFocus=document.activeElement;release();await resolving;
+  assert.notEqual(button,original);assert.equal(pendingFocus,status);assert.equal(document.activeElement,button);assert.equal(button.disabled,false);
+  adapter.getCart=()=>[{product_key:'ACORN-KIT',title:'Item',quantity:1,max_quantity:3,amount_minor:100,currency:'AUD'}];
+  vm.runInContext('renderCart()',context);assert.match(html,/>Resume previous checkout →/);
+});
+test('GEL presenter receipt-only confirmation binds the originating prepared request ID',async()=>{
+  const source=await readFile(new URL('../examples/gel-theme-pack/src/app.mjs',import.meta.url),'utf8');
+  const render=source.slice(source.indexOf('function emptyCart()'),source.indexOf('function checkoutPreview()'));
+  const requestId='checkout_'+'a'.repeat(32),calls=[],navigations=[];let button;
+  const adapter={preview:false,attemptPending:true,checkoutEnabled:true,checkoutLocked:false,getCart:()=>[],
+    async checkout(options){
+      calls.push(options);this.checkoutLocked=true;
+      if(calls.length===1){this.checkoutLocked=false;throw Object.assign(Error('storage unavailable'),{receiptOnlyAvailable:true,attemptRequestId:requestId});}
+      return 'https://checkout.stripe.com/receipt-only';
+    }};
+  const content={set innerHTML(value){button=value.includes('id="checkout"')?{disabled:/id="checkout" disabled/.test(value),focus(){},addEventListener:(_name,fn)=>{button.click=fn;}}:null;}};
+  const context=vm.createContext({adapter,busy:false,counts(){},h:String,catalogueUrl:()=>'/shop/',confirm:()=>true,
+    $:selector=>selector==='#content'?content:selector==='#checkout'?button:selector==='#message'?{focus(){}}:null,
+    location:{assign:url=>navigations.push(url)},message:(_text,isError)=>assert.notEqual(isError,true)});
+  vm.runInContext(`${render};renderCart();`,context);await button.click();
+  assert.equal(calls.length,2);assert.equal(calls[0],undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])),{receiptOnly:true,expectedAttemptId:requestId});
+  assert.deepEqual(navigations,['https://checkout.stripe.com/receipt-only']);
 });
 test('confirmed return clears matching pending cart only; unknown remains locked',async()=>{
   const {storage}=setup('?checkout=complete&session_id=cs_test_match');
@@ -214,10 +413,11 @@ test('genuinely absent storage requires explicit receipt-only choice before any 
   setup();Object.defineProperty(window,'localStorage',{value:null});
   const adapter=await createAdapter(presentation);adapter.add('ACORN-KIT');
   let posts=0;globalThis.fetch=async()=>{posts++;throw Error('offline')};
-  await assert.rejects(adapter.checkout(),error=>error.receiptOnlyAvailable===true);
+  let failure;await assert.rejects(adapter.checkout(),error=>{failure=error;return error.receiptOnlyAvailable===true;});
+  assert.match(failure.attemptRequestId,/^checkout_[a-f0-9]{32}$/);
   assert.equal(posts,0);assert.equal(adapter.count(),1);assert.equal(adapter.checkoutLocked,false);
   let payload;globalThis.fetch=async(_url,request)=>{payload=JSON.parse(request.body);return {ok:true,json:async()=>({session_id:'cs_test_retry',checkout_url:'https://checkout.stripe.com/test'})}};
-  assert.equal(await adapter.checkout({receiptOnly:true}),'https://checkout.stripe.com/test');
+  assert.equal(await adapter.checkout({receiptOnly:true,expectedAttemptId:failure.attemptRequestId}),'https://checkout.stripe.com/test');
   assert.equal(payload.review_invitation_opt_in,false);assert.equal(payload.browser_challenge,undefined);
 });
 test('GEL property getter failure after a lost POST cannot use receipt-only to replace the persisted attempt',async()=>{

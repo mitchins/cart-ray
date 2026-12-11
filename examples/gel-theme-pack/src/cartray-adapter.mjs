@@ -30,7 +30,8 @@ export async function createAdapter(config) {
       return {requestId:browserAttempt.payload.checkout_request_id,catalogueVersion:browserAttempt.catalogueVersion,
         revision:browserAttempt.revision,items:browserAttempt.items,
         permission:browserAttempt.payload.review_invitation_opt_in===true,
-        wordingVersion:browserAttempt.payload.review_invitation_wording_version,nativeHandover:true,browserAttempt:true};
+        wordingVersion:browserAttempt.payload.review_invitation_wording_version,nativeHandover:true,browserAttempt:true,
+        hasBrowserChallenge:browserAttempt.payload.browser_challenge!==undefined};
     }
     if(validAttempt(legacy) && legacy.catalogueVersion===catalogue.version)return legacy;
     try {storage?.removeItem(attemptKey);} catch { /* storage is optional */ }
@@ -54,9 +55,8 @@ export async function createAdapter(config) {
   if(!attemptReadUnknown){
     try{
       knownSession=await reconcileBrowserAttempt(source,storage);
-      if(knownSession?.state==='expired'){
-        releaseLegacyAttempt(knownSession.requestId);attempt=restoreAttempt();
-      }
+      if(knownSession?.state==='expired')releaseLegacyAttempt(knownSession.requestId);
+      attempt=restoreAttempt();
     }catch{attemptReadUnknown=true;}
   }
   const params=new URLSearchParams(location.search);
@@ -78,6 +78,7 @@ export async function createAdapter(config) {
       cart.set(product.product_key,product.max_quantity);changed=true;
     }
     if(changed){revision++;persistCart(storage,catalogue.version,cart,revision);}
+    return changed;
   }
   if(!attempt && !attemptReadUnknown && params.get('checkout')!=='complete')reconcileEditableCart();
   let returnResult=null;
@@ -103,37 +104,57 @@ export async function createAdapter(config) {
       addToCart(cart,p);revision++;persistCart(storage,catalogue.version,cart,revision);return true;
     },
     setPermission(value){if(!this.checkoutLocked&&!this.attemptPending)this.state.permission=value===true;},
-    async checkout({receiptOnly=false}={}){
+    async checkout({receiptOnly=false,expectedAttemptId=undefined}={}){
       storage=browserStorage();
       if(this.checkoutLocked || !this.checkoutEnabled)throw new Error('Checkout is not available.');
-      const selectedCart=new Map(cart),selectedRevision=revision,snapshot=cartSnapshot(selectedCart);
+      if(expectedAttemptId!==undefined&&(!receiptOnly||typeof expectedAttemptId!=='string'))throw new Error('Checkout is not available.');
       const permission=this.permissionEnabled?this.state.permission:false;
-      // Bind an already displayed Resume action before any storage/lock reconciliation.
-      let expectedRequestId=attempt?.browserAttempt?attempt.requestId:undefined;
+      // Null is an explicit fresh Checkout; a request ID is the displayed Resume intent.
+      const intentId=expectedAttemptId??attempt?.requestId??null;
+      const browserIntent=expectedAttemptId!==undefined||attempt?.browserAttempt===true;
+      const legacyIntent=attempt?.requestId===intentId&&!attempt?.browserAttempt;
+      const legacyContract=legacyIntent?{
+        catalogueVersion:attempt.catalogueVersion,revision:attempt.revision,items:JSON.stringify(attempt.items),permission:attempt.permission,
+        wordingVersion:attempt.wordingVersion||source.reviewInvitationWordingVersion||'review-invitation-v1',receiptOnly:attempt.nativeHandover!==true,
+      }:null;
+      const changedAttempt=()=>{
+        const error=new Error('The previous checkout changed. Review it before resuming.');
+        error.receiptRecoveryRequired=true;return error;
+      };
+      const checkIntent=()=>{
+        if((attempt?.requestId??null)!==intentId||(browserIntent&&!attempt?.browserAttempt))throw changedAttempt();
+      };
       let submittedRequestId;
       this.checkoutLocked=true;
       try{
         refreshAttemptState(this);
-        if(expectedRequestId && (!attempt?.browserAttempt||attempt.requestId!==expectedRequestId))
-          throw new Error('The previous checkout changed. Reload before resuming it.');
-        expectedRequestId??=attempt?.browserAttempt?attempt.requestId:undefined;
+        checkIntent();
+        if(!attempt&&reconcileEditableCart()){
+          const error=new Error('Cart quantities changed. Review your cart before continuing to payment.');
+          error.cartReviewRequired=true;throw error;
+        }
+        const selectedCart=new Map(cart),selectedRevision=revision,snapshot=cartSnapshot(selectedCart);
+        const checkLegacySnapshot=()=>{
+          if(!legacyContract)return;
+          const effectiveWording=attempt?.wordingVersion||(attempt?.browserAttempt?undefined:legacyContract.wordingVersion);
+          if(!attempt||attempt.catalogueVersion!==legacyContract.catalogueVersion||attempt.revision!==legacyContract.revision||
+              JSON.stringify(attempt.items)!==legacyContract.items||attempt.permission!==legacyContract.permission||
+              effectiveWording!==legacyContract.wordingVersion||(legacyContract.receiptOnly&&attempt.hasBrowserChallenge)||
+              legacyContract.catalogueVersion!==catalogue.version||legacyContract.revision!==selectedRevision||
+              legacyContract.items!==JSON.stringify(snapshot)||legacyContract.permission!==permission)
+            throw new Error('A previous checkout may have started. Contact the store before starting another.');
+        };
+        checkLegacySnapshot();
         const status=await reconcileBrowserAttempt(source,storage);
-        // Reconciliation can discover another tab's attempt while this click waits for its lock.
-        expectedRequestId??=status?.requestId;
+        if(status&&status.requestId!==intentId)throw changedAttempt();
         if(status?.state==='confirmed'||status?.state==='expired'){
-          if(expectedRequestId&&status.requestId!==expectedRequestId)
-            throw new Error('The previous checkout changed. Reload before resuming it.');
           if(status.state==='expired')releaseLegacyAttempt(status.requestId);
           refreshAttemptState(this);
           return checkoutRecoveryPath(location.pathname,status);
         }
         refreshAttemptState(this);
-        if(expectedRequestId && (!attempt?.browserAttempt||attempt.requestId!==expectedRequestId))
-          throw new Error('The previous checkout changed. Reload before resuming it.');
-        expectedRequestId??=attempt?.browserAttempt?attempt.requestId:undefined;
-        if(attempt&&!attempt.browserAttempt && (attempt.catalogueVersion!==catalogue.version || attempt.revision!==selectedRevision ||
-            JSON.stringify(attempt.items)!==JSON.stringify(snapshot) || attempt.permission!==permission))
-          throw new Error('A previous checkout may have started. Contact the store before starting another.');
+        checkIntent();checkLegacySnapshot();
+        const expectedRequestId=attempt?.browserAttempt?intentId:null;
         if(!attempt){
           if(!selectedCart.size)throw new Error('Checkout is not available.');
           attempt={requestId:`checkout_${crypto.randomUUID().replaceAll('-','')}`,catalogueVersion:catalogue.version,
@@ -146,9 +167,9 @@ export async function createAdapter(config) {
           cart:attempt.browserAttempt?new Map(attempt.items):selectedCart,
           revision:attempt.browserAttempt?attempt.revision:selectedRevision,
           requestId:submittedRequestId,expectedRequestId,storage,
-          receiptOnly,legacyAttempt:attempt.nativeHandover!==true,
+          receiptOnly,legacyAttempt:legacyContract?.receiptOnly??(attempt.nativeHandover!==true),
           reviewInvitationOptIn:this.permissionEnabled?attempt.permission:undefined,
-          reviewInvitationWordingVersion:attempt.wordingVersion || source.reviewInvitationWordingVersion || 'review-invitation-v1'});
+          reviewInvitationWordingVersion:legacyContract?.wordingVersion || attempt.wordingVersion || source.reviewInvitationWordingVersion || 'review-invitation-v1'});
         releaseLegacyAttempt(submittedRequestId);
         attempt=null;this.attemptPending=false;
         return result.state?checkoutRecoveryPath(location.pathname,result):result.url;

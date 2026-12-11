@@ -207,6 +207,132 @@ test('an expected attempt cannot resume a different shared checkout',async()=>{
   assert.equal(storage.getItem(attemptKey),original);
 });
 
+test('a captured legacy retry cannot acquire existing browser authority even with the same request ID',async()=>{
+  for(const knownSession of [false,true]){
+    const storage=storageFixture();
+    const prepared=createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>{
+      if(!knownSession)throw Error('lost response');
+      return response();
+    }}));
+    if(knownSession)await prepared;else await assert.rejects(prepared,/lost response/);
+    const original=[...storage.data];
+    await assert.rejects(createCheckoutAndStorePending(options(storage,{
+      expectedRequestId:'checkout_native',legacyAttempt:true,receiptOnly:true,
+      fetchImpl:async()=>assert.fail('legacy authority mismatch must stop before reconciliation or submission'),
+    })),error=>error.receiptRecoveryRequired===true);
+    assert.deepEqual([...storage.data],original);
+  }
+});
+
+test('the captured legacy payload remains exact under the submission lock for known and sessionless attempts',async()=>{
+  const changes={
+    unchanged:()=>{},
+    wording:saved=>{saved.payload.review_invitation_wording_version='review-invitation-v3';},
+    permission:saved=>{saved.payload.review_invitation_opt_in=false;},
+    items:saved=>{saved.payload.items[0].quantity=2;},
+    manifest:saved=>{saved.payload.manifest_version='changed-catalogue';},
+    extra:saved=>{saved.payload.invoice_creation=true;},
+    revision:saved=>{saved.revision++;},
+    snapshot:saved=>{saved.items=[['A',2]];},
+  };
+  for(const knownSession of [false,true])for(const [change,mutate] of Object.entries(changes)){
+    const storage=storageFixture();
+    const prepared=createCheckoutAndStorePending(options(storage,{legacyAttempt:true,fetchImpl:async()=>{
+      if(!knownSession)throw Error('lost legacy response');
+      return response({...result,browser_proof:undefined});
+    }}));
+    if(knownSession)await prepared;else await assert.rejects(prepared,/lost legacy response/);
+    const saved=JSON.parse(storage.getItem(attemptKey)),originalPayload=JSON.stringify(saved.payload);
+    mutate(saved);storage.setItem(attemptKey,JSON.stringify(saved));
+    const bytes=[...storage.data],fresh=await import(`../storefront/app.js?legacy-lock=${crypto.randomUUID()}`);
+    let calls=0;
+    const resumed=fresh.createCheckoutAndStorePending(options(storage,{
+      expectedRequestId:'checkout_native',legacyAttempt:true,fetchImpl:async(_url,request)=>{
+        calls++;
+        assert.equal(change,'unchanged','a changed legacy contract must stop before any request');
+        if(knownSession){assert.notEqual(request?.method,'POST');return response({state:'pending'});}
+        assert.equal(request.body,originalPayload);return response({...result,browser_proof:undefined});
+      },
+    }));
+    if(change==='unchanged'){assert.equal((await resumed).sessionId,result.session_id);assert.equal(calls,1);}
+    else{
+      await assert.rejects(resumed,error=>error.receiptRecoveryRequired===true);
+      assert.equal(calls,0);assert.deepEqual([...storage.data],bytes);
+    }
+  }
+});
+
+for(const arrival of ['before click','while acquiring lock'])test(`native fresh checkout cannot adopt another tab's order arriving ${arrival}`,async()=>{
+  const otherStorage=storageFixture();
+  await createCheckoutAndStorePending(options(otherStorage,{cart:new Map([['A',2]]),revision:2,
+    requestId:'checkout_other_tab',fetchImpl:async()=>response()}));
+  const otherAttempt=otherStorage.getItem(attemptKey),storage=storageFixture(),requests=[];
+  await withNativeStorefront(storage,async(url,request)=>{
+    requests.push({url,method:request?.method??'GET'});
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`);
+    return response({state:'pending'});
+  },async({add,checkout,elements,navigations})=>{
+    await add.listeners.get('click')();
+    assert.equal(checkout.textContent,'Checkout');
+    const currentCart=storage.getItem('cartray.cart.v1'),setItem=storage.setItem;
+    let writes=0;
+    storage.setItem=(key,value)=>{writes++;return setItem(key,value);};
+    if(arrival==='before click')setItem(attemptKey,otherAttempt);
+    else navigator.locks.request=async(_key,action)=>{setItem(attemptKey,otherAttempt);return action();};
+    await checkout.listeners.get('click')();
+    assert.equal(writes,0);assert.deepEqual(requests,[]);assert.deepEqual(navigations,[]);
+    assert.equal(storage.getItem(attemptKey),otherAttempt);
+    assert.equal(storage.getItem('cartray.cart.v1'),currentCart);
+    assert.equal(checkout.textContent,'Resume checkout');
+    assert.match(elements.get('#status').textContent,/Select Resume checkout/);
+    navigator.locks.request=async(_key,action)=>action();
+    await checkout.listeners.get('click')();
+    assert.deepEqual(requests,[{url:`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`,method:'GET'}]);
+    assert.deepEqual(navigations,[result.checkout_url]);
+    assert.equal(storage.getItem('cartray.cart.v1'),currentCart,'explicit resume preserves the newer cart');
+  });
+});
+
+for(const stall of ['fetch','body'])test(`checkout ${stall} deadline releases the lock for an earlier receipt and retains the exact pending request`,{timeout:1000},async t=>{
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const earlierHandover=storage.getItem(handoverKey);
+  assert.equal(await finishBrowserAttempt(configuration,storage,result.session_id),true);
+  const cart=new Map([['A',2]]);persistCart(storage,catalogue.version,cart,2);
+  let signal,firstBody,notifyStarted;
+  const postStarted=new Promise(resolve=>{notifyStarted=resolve;});
+  t.mock.timers.enable({apis:['setTimeout']});
+  const pendingOptions=options(storage,{cart,revision:2,requestId:'checkout_after_earlier_order',fetchImpl:async(_url,request)=>{
+    signal=request.signal;firstBody=request.body;notifyStarted();
+    return stall==='fetch'?new Promise(()=>{}):{ok:true,json:()=>new Promise(()=>{})};
+  }});
+  const timedOut=assert.rejects(createCheckoutAndStorePending(pendingOptions),/timed out.*same request/);
+  await Promise.race([postStarted,timedOut.then(()=>assert.fail('checkout must reach the provider before timing out'))]);
+  assert.ok(signal,'the checkout POST must start before its deadline is advanced');
+  const submitted=storage.getItem(attemptKey);
+  assert.equal(JSON.parse(submitted).phase,'submitted');
+  const earlierReceipt=processCheckoutReturn({configuration,sessionId:result.session_id,storage,catalogue,cart,revision:2,
+    poll:async()=>({state:'confirmed',receipt:{currency:'aud',items:[{product_key:'A',quantity:1,unit_amount_minor:100}]}}),
+    fetchImpl:async(url,request)=>{
+      assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);
+      assert.equal(JSON.parse(request.body).session_id,result.session_id);
+      return response({path});
+    }});
+  await new Promise(setImmediate);
+  t.mock.timers.tick(30_000);
+  const [,receipt]=await Promise.all([timedOut,earlierReceipt]);
+  assert.equal(signal.aborted,true);assert.equal(receipt.state,'confirmed');assert.equal(receipt.accessPath,path);
+  assert.equal(receipt.cleared,false);assert.equal(cart.get('A'),2);
+  assert.equal(storage.getItem(handoverKey),earlierHandover);
+  assert.equal(storage.getItem(attemptKey),submitted,'earlier receipt cleanup must not consume the newer request');
+  let retries=0;
+  await createCheckoutAndStorePending({...pendingOptions,fetchImpl:async(_url,request)=>{
+    retries++;assert.equal(request.body,firstBody);
+    return response({...result,session_id:'cs_test_after_earlier_order'});
+  }});
+  assert.equal(retries,1);
+});
+
 for(const stall of ['fetch','body'])test(`status ${stall} timeout releases the attempt lock without retiring the order`,{timeout:1000},async()=>{
   const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
   let signal;
@@ -254,6 +380,50 @@ test('failed submitted-state persistence requires storage recovery without offer
   storage.setItem=setItem;
   await createCheckoutAndStorePending(opts);assert.equal(posts,1);
   assert.ok(JSON.parse(storage.getItem(attemptKey)).payload.browser_challenge,'recovery does not silently downgrade the attempt');
+});
+
+test('later write failures cannot downgrade a durable prepared attempt, including after reload',async()=>{
+  const storage=storageFixture(),setItem=storage.setItem;let posts=0;
+  storage.setItem=(key,value)=>{
+    if(key===attemptKey&&JSON.parse(value).phase==='submitted')throw Error('submitted write unavailable');
+    return setItem(key,value);
+  };
+  const opts=options(storage,{fetchImpl:async()=>{posts++;return response();}});
+  await assert.rejects(createCheckoutAndStorePending(opts),error=>error.storageRecoveryRequired===true);
+  const original=storage.getItem(attemptKey),originalPayload=JSON.parse(original).payload;
+  assert.equal(JSON.parse(original).phase,'prepared');assert.ok(originalPayload.browser_challenge);
+  storage.setItem=()=>{throw Error('all writes now unavailable');};
+  const reloaded=await import(`../storefront/app.js?prepared-reload=${crypto.randomUUID()}`);
+  for(const create of [createCheckoutAndStorePending,reloaded.createCheckoutAndStorePending]){
+    for(const receiptOnly of [false,true])await assert.rejects(create({...opts,receiptOnly}),
+      error=>error.storageRecoveryRequired===true&&error.receiptOnlyAvailable!==true);
+  }
+  assert.equal(posts,0);assert.equal(storage.getItem(attemptKey),original);
+  storage.setItem=setItem;const bodies=[];
+  await assert.rejects(reloaded.createCheckoutAndStorePending({...opts,fetchImpl:async(_url,request)=>{
+    posts++;bodies.push(request.body);throw Error('response lost after successful submission');
+  }}));
+  const recovered=await import(`../storefront/app.js?prepared-recovery=${crypto.randomUUID()}`);
+  await recovered.createCheckoutAndStorePending({...opts,receiptOnly:true,fetchImpl:async(_url,request)=>{
+    posts++;bodies.push(request.body);return response();
+  }});
+  assert.equal(posts,2);assert.equal(bodies[0],bodies[1]);assert.deepEqual(JSON.parse(bodies[0]),originalPayload);
+  assert.equal(JSON.parse(storage.getItem(handoverKey)).verifier,JSON.parse(original).verifier);
+});
+
+test('a prepared write that takes effect before throwing must be recovered before any receipt-only submission',async()=>{
+  const storage=storageFixture(),setItem=storage.setItem;let posts=0;
+  storage.setItem=(key,value)=>{setItem(key,value);throw Error('write completed but acknowledgement failed');};
+  const opts=options(storage,{fetchImpl:async()=>{posts++;return response();}});
+  for(const receiptOnly of [false,true])await assert.rejects(createCheckoutAndStorePending({...opts,receiptOnly}),
+    error=>error.storageRecoveryRequired===true&&error.receiptOnlyAvailable!==true);
+  assert.equal(posts,0);
+  const prepared=JSON.parse(storage.getItem(attemptKey));assert.ok(prepared.payload.browser_challenge);
+  storage.setItem=setItem;
+  await createCheckoutAndStorePending({...opts,fetchImpl:async(_url,request)=>{
+    posts++;assert.deepEqual(JSON.parse(request.body),prepared.payload);return response();
+  }});
+  assert.equal(posts,1);
 });
 
 test('exchange sends only the persisted handover wire contract as a JSON POST',async()=>{
@@ -384,7 +554,11 @@ test('pre-POST storage write or readback failures offer receipt-only without sen
     if(failure==='write')storage.setItem=()=>{throw Error('denied');};
     if(failure==='readback')storage.getItem=()=>null;
     const opts=options(storage,{configuration:{...configuration,apiBaseUrl:`https://${failure}.test`},
-      fetchImpl:async(_url,request)=>{sends++;assert.equal(JSON.parse(request.body).browser_challenge,undefined);return response({...result,browser_proof:undefined});}});
+      fetchImpl:async(_url,request)=>{
+        sends++;assert.equal(JSON.parse(request.body).browser_challenge,undefined);
+        if(storage)assert.equal(storage.data.size,0,'unverified pre-POST bytes must be removed before receipt-only submission');
+        return response({...result,browser_proof:undefined});
+      }});
     await assert.rejects(createCheckoutAndStorePending(opts),e=>e.receiptOnlyAvailable===true);
     assert.equal(sends,0);
     await createCheckoutAndStorePending({...opts,receiptOnly:true});assert.equal(sends,1);

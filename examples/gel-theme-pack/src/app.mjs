@@ -29,18 +29,35 @@ function renderCart(){
     $('#content').innerHTML=`<section class="empty-state"><h2>Check your previous checkout.</h2><p>Your current cart is empty. Resume the earlier checkout to check its status or continue payment.</p><button type="button" class="button" id="checkout" ${!adapter.checkoutEnabled||adapter.checkoutLocked?'disabled':''}>Resume previous checkout →</button></section>`;
     bindCheckout();return;
   }
-  $('#content').innerHTML=`<div class="cart-layout"><div><ul class="cart-lines">${lines.map(p=>`<li class="cart-line"><img src="${h(image(p))}" alt="" width="106" height="104"><div><h2><a href="${h(productUrl(p))}">${h(p.title)}</a></h2><p class="muted small">${h(p.category)} · ${price(p)} each</p>${quantityControls(p)}<button class="text-button remove" type="button" data-remove="${h(p.product_key)}" ${adapter.checkoutLocked||adapter.attemptPending?'disabled':''}>Remove <span class="sr-only">${h(p.title)}</span></button></div><p class="line-price">${amount(p.amount_minor*p.quantity,p.currency)}</p></li>`).join('')}</ul><a class="text-link" href="${h(catalogueUrl())}">← Continue shopping</a></div><aside class="order-summary" aria-labelledby="summary-title"><h2 id="summary-title">Order summary</h2><div class="summary-row"><span>Items (${adapter.count()})</span><span>${amount(adapter.subtotal())}</span></div><p class="muted small">Your final total is confirmed at secure checkout.</p><div class="summary-row total"><span>Subtotal</span><span>${amount(adapter.subtotal())}</span></div>${adapter.permissionEnabled?`<label class="permission" id="review-invitation-choice"><input type="checkbox" id="review-invitation-opt-in" ${adapter.state.permission?'checked':''} ${adapter.checkoutLocked||adapter.attemptPending?'disabled':''}><span>${h(adapter.permissionWording||"I'm happy to receive invitations to review products I purchase.")}<br><span class="muted">Optional. You can unsubscribe at any time.</span></span></label>`:''}<button type="button" class="button wide" id="checkout" ${!adapter.checkoutEnabled||adapter.checkoutLocked?'disabled':''}>${adapter.preview?'Preview secure checkout':'Continue to secure payment'} →</button>${adapter.attemptPending?'<p class="muted small">A checkout may already have started. Retry to resume the same request.</p>':''}<p class="payment-note">${icon('lock')} ${adapter.preview?'Simulation only · nothing will be charged':'Payment handled by Stripe'}</p></aside></div>`;
+  $('#content').innerHTML=`<div class="cart-layout"><div><ul class="cart-lines">${lines.map(p=>`<li class="cart-line"><img src="${h(image(p))}" alt="" width="106" height="104"><div><h2><a href="${h(productUrl(p))}">${h(p.title)}</a></h2><p class="muted small">${h(p.category)} · ${price(p)} each</p>${quantityControls(p)}<button class="text-button remove" type="button" data-remove="${h(p.product_key)}" ${adapter.checkoutLocked||adapter.attemptPending?'disabled':''}>Remove <span class="sr-only">${h(p.title)}</span></button></div><p class="line-price">${amount(p.amount_minor*p.quantity,p.currency)}</p></li>`).join('')}</ul><a class="text-link" href="${h(catalogueUrl())}">← Continue shopping</a></div><aside class="order-summary" aria-labelledby="summary-title"><h2 id="summary-title">Order summary</h2><div class="summary-row"><span>Items (${adapter.count()})</span><span>${amount(adapter.subtotal())}</span></div><p class="muted small">Your final total is confirmed at secure checkout.</p><div class="summary-row total"><span>Subtotal</span><span>${amount(adapter.subtotal())}</span></div>${adapter.permissionEnabled?`<label class="permission" id="review-invitation-choice"><input type="checkbox" id="review-invitation-opt-in" ${adapter.state.permission?'checked':''} ${adapter.checkoutLocked||adapter.attemptPending?'disabled':''}><span>${h(adapter.permissionWording||"I'm happy to receive invitations to review products I purchase.")}<br><span class="muted">Optional. You can unsubscribe at any time.</span></span></label>`:''}<button type="button" class="button wide" id="checkout" ${!adapter.checkoutEnabled||adapter.checkoutLocked?'disabled':''}>${adapter.preview?'Preview secure checkout':adapter.attemptPending?'Resume previous checkout':'Continue to secure payment'} →</button>${adapter.attemptPending?'<p class="muted small">A checkout may already have started. Retry to resume the same request.</p>':''}<p class="payment-note">${icon('lock')} ${adapter.preview?'Simulation only · nothing will be charged':'Payment handled by Stripe'}</p></aside></div>`;
   $('#review-invitation-opt-in')?.addEventListener('change',e=>adapter.setPermission(e.target.checked));
   bindCheckout();
+}
+function renderCheckoutProgress(){
+  renderCart();
+  const checkout=$('#checkout');
+  const target=checkout&&!checkout.disabled?checkout:$('#message')||$('#content h2');
+  if(target){if(target!==checkout)target.tabIndex=-1;target.focus();}
 }
 function bindCheckout(){
   $('#checkout').addEventListener('click',async()=>{
     if(busy)return; busy=true;$('#checkout').disabled=true;
-    try{const next=adapter.checkout();if(!adapter.preview)renderCart();location.assign(await next);}catch(error){
-      if(error.receiptOnlyAvailable && globalThis.confirm?.('Browser access cannot be saved. Continue with receipt-only checkout?')){
-        try{const next=adapter.checkout({receiptOnly:true});renderCart();location.assign(await next);return;}catch{ /* Keep the attempt for retry. */ }
+    try{
+      const next=adapter.checkout();
+      if(!adapter.preview){message('Checking checkout…');renderCheckoutProgress();}
+      location.assign(await next);
+    }catch(error){
+      let failure=error;
+      if(error.receiptOnlyAvailable&&typeof error.attemptRequestId==='string' && globalThis.confirm?.('Browser access cannot be saved. Continue with receipt-only checkout?')){
+        try{
+          const next=adapter.checkout({receiptOnly:true,expectedAttemptId:error.attemptRequestId});
+          message('Checking checkout…');renderCheckoutProgress();location.assign(await next);return;
+        }catch(retryError){failure=retryError;}
       }
-      message(adapter.attemptPending?'Checkout is currently unavailable. Retry checks the previous checkout.':'Checkout is currently unavailable. Your cart is still here. Please try again.',true);renderCart();
+      message(failure.cartReviewRequired?'Cart quantities have changed. Review your cart before continuing to payment.':
+        failure.receiptRecoveryRequired?'Checkout has changed. Review the checkout action before continuing.':
+        adapter.attemptPending?'Checkout is currently unavailable. Retry checks the previous checkout.':'Checkout is currently unavailable. Your cart is still here. Please try again.',true);
+      renderCheckoutProgress();
     }finally{busy=false;}
   });
 }
