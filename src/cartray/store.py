@@ -467,7 +467,7 @@ class SqliteOrderStore:
         return await self.load_order(row["order_id"])
 
     async def load_order(self, order_id: str) -> CheckoutOrder:
-        order = self.order_row(order_id)
+        order = dict(self.order_row(order_id))
         items = tuple(
             OrderItem(
                 product_key=row["product_key"],
