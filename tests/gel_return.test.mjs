@@ -8,6 +8,26 @@ import {confirmedCheckoutView,orderReferenceElement} from '../storefront/app.js'
 const source=await readFile(new URL('../examples/gel-theme-pack/src/app.mjs',import.meta.url),'utf8');
 const render=source.slice(source.indexOf('async function renderReturn('),source.indexOf('function renderInbox('));
 
+test('GEL offers purchase access only for an authorized confirmed local token path',async()=>{
+  const path='/order-access#token='+'A'.repeat(43);
+  for(const state of ['confirmed','pending','expired','unavailable']){
+    for(const accessPath of [path,'https://evil.test/order-access#token='+'A'.repeat(43),'/order-access?token=public']){
+      const links=[];
+      const context=vm.createContext({adapter:{preview:false},location:{pathname:'/purchase-return/',search:''},
+        document:{dispatchEvent(){},createElement(tag){return {tag};}},CustomEvent:class {},
+        icon:()=>'',h:String,url:String,catalogueUrl:()=>'/shop/',
+        $:selector=>selector.includes('button-row')?{append:node=>links.push(node)}:{},
+      });
+      await vm.runInContext(`${render}; renderReturn(${JSON.stringify({state,accessPath})})`,context);
+      assert.equal(links.length,state==='confirmed'&&accessPath===path?1:0);
+      if(links.length){
+        assert.equal(links[0].textContent,'Access your purchase');assert.equal(links[0].href,path);
+        assert.equal(links[0].referrerPolicy,'no-referrer');
+      }
+    }
+  }
+});
+
 test('GEL shared renderer shows confirmed receipt lines as text, never current cart contents',async()=>{
   const result={state:'confirmed',...confirmedCheckoutView(false,{currency:'aud',items:[
     {product_key:'<img src=x onerror=alert(1)>',quantity:2,unit_amount_minor:1250},

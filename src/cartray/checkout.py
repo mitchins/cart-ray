@@ -24,6 +24,7 @@ from .models import (
     CheckoutSpec,
     OrderItem,
 )
+from .order_access import browser_fingerprint, browser_proof
 from .store import SqliteOrderStore
 
 
@@ -37,6 +38,9 @@ class CheckoutService:
     review_invitations_enabled: bool = False
     review_invitation_default_selected: bool = False
     store_review_subject: str | None = None
+    browser_access_key: str | None = None
+    merchant_id: str | None = None
+    environment: str = "test"
 
     async def checkout(self, request: CheckoutRequest) -> CheckoutRedirect:
         # The browser may request an opt-in, but cannot enable the merchant's
@@ -57,12 +61,15 @@ class CheckoutService:
                     ).encode()
                 ).hexdigest()
             )
+        fingerprint = browser_fingerprint(fingerprint, request.browser_challenge)
         order = await self.store.find_order_by_request(request.checkout_request_id, fingerprint)
         if order is None:
             order = self._reconstruct_order(request, requested_items, fingerprint)
         start = await self.store.start_or_load(order, nonce=uuid4().hex)
         if start.redirect is not None:
-            return start.redirect
+            if request.browser_challenge is None:
+                return start.redirect
+            return await self._persisted_redirect(start.order_id, fingerprint, request.browser_challenge)
         if start.order_id != order.order_id:
             order = await self.store.load_order(start.order_id)
 
@@ -81,7 +88,23 @@ class CheckoutService:
         )
         redirect = await self.gateway.create_checkout(spec)
         await self.store.attach_redirect(start.order_id, redirect)
-        return redirect
+        if request.browser_challenge is None:
+            return redirect
+        return await self._persisted_redirect(start.order_id, fingerprint, request.browser_challenge)
+
+    async def _persisted_redirect(self, order_id, fingerprint, challenge):
+        row = await self.store.browser_handover_context(order_id)
+        if row is None or row["request_fingerprint"] != fingerprint or not row["redirect_url"]:
+            raise RuntimeError("checkout redirect unavailable")
+        proof = None
+        if challenge is not None and self.browser_access_key is not None:
+            try:
+                proof = browser_proof(self.browser_access_key, self.merchant_id, self.environment, row, challenge)
+            except ValueError:
+                # Optional access configuration must not strand a persisted checkout.
+                # No proof is returned; the exchange independently fails closed.
+                print("Browser handover unavailable: invalid order-access configuration")
+        return CheckoutRedirect(row["external_session_id"], row["redirect_url"], proof)
 
     def _reconstruct_order(
         self,
@@ -149,3 +172,4 @@ def checkout_success_url(configured_url: str) -> str:
         raise RuntimeError("CartRay success URL must not define session_id")
     separator = "&" if parsed.query else ""
     return urlunparse(parsed._replace(query=f"{parsed.query}{separator}session_id={{CHECKOUT_SESSION_ID}}"))
+

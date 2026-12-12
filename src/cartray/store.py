@@ -295,6 +295,20 @@ class SqliteOrderStore:
         return cls(sqlite3.connect(":memory:"), lease_seconds=lease_seconds)
 
     async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None) -> CheckoutStart:
+        try:
+            return await self._start_or_load(order, nonce=nonce, now=now)
+        except sqlite3.IntegrityError:
+            winner = await self.find_order_by_request(order.checkout_request_id, order.request_fingerprint)
+            if winner is None:
+                raise
+            return await self._start_or_load(winner, nonce=nonce, now=now)
+
+    async def browser_handover_context(self, order_id):
+        return self.connection.execute("""SELECT o.order_id,o.request_fingerprint,o.created_at,
+            s.external_session_id,s.redirect_url FROM orders o JOIN checkout_sessions s USING(order_id)
+            WHERE o.order_id=?""", (order_id,)).fetchone()
+
+    async def _start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None) -> CheckoutStart:
         now = int(time.time()) if now is None else now
         with self.connection:
             row = self.connection.execute(
@@ -919,6 +933,11 @@ class D1OrderStore:
     def __init__(self, database, *, lease_seconds: int = 60) -> None:
         self.database = database
         self.lease_seconds = lease_seconds
+
+    async def browser_handover_context(self, order_id):
+        return await self._first("""SELECT o.order_id,o.request_fingerprint,o.created_at,
+            s.external_session_id,s.redirect_url FROM orders o JOIN checkout_sessions s USING(order_id)
+            WHERE o.order_id=?""", order_id)
 
     async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None) -> CheckoutStart:
         now = int(time.time()) if now is None else now

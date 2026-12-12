@@ -231,7 +231,10 @@ test("production checkout posts exactly the trusted browser payload", async () =
   });
 
   assert.deepEqual(checkout, { url: "https://checkout.stripe.test/session", sessionId: "cs_test_1" });
-  assert.deepEqual(request, [
+  const { signal, ...wireRequest } = request[1];
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual([request[0], wireRequest], [
     "https://api.test.invalid/checkout",
     {
       method: "POST",
@@ -322,6 +325,8 @@ test("a cart changed during checkout creation cannot be cleared by that checkout
   const cart = new Map([["TEST-TEMPLATE", 1]]);
   persistCart(storage, catalogue.version, cart, 1);
   let resolveCheckout;
+  let markFetchStarted;
+  const fetchStarted = new Promise(resolve => { markFetchStarted = resolve; });
   const checkoutPromise = createCheckoutAndStorePending({
     configuration: { checkoutEnabled: true, apiBaseUrl: "https://api.test.invalid" },
     catalogueVersion: catalogue.version,
@@ -329,10 +334,11 @@ test("a cart changed during checkout creation cannot be cleared by that checkout
     revision: 1,
     requestId: "checkout_1",
     storage,
-    fetchImpl: () => new Promise((resolve) => { resolveCheckout = resolve; }),
+    fetchImpl: () => new Promise((resolve) => { resolveCheckout = resolve; markFetchStarted(); }),
   });
   addToCart(cart, catalogue.products[1]);
   persistCart(storage, catalogue.version, cart, 2);
+  await Promise.race([fetchStarted, checkoutPromise]);
   resolveCheckout({ ok: true, json: async () => ({ checkout_url: "https://checkout.stripe.test/session", session_id: "cs_test_race" }) });
   await checkoutPromise;
 
@@ -467,3 +473,4 @@ test("review invitation permission carries the customer’s actual choice", () =
   assert.equal(checkoutPayload("v", cart, "id", false).review_invitation_opt_in, false);
   assert.equal(checkoutPayload("v", cart, "id", true).review_invitation_opt_in, true);
 });
+
