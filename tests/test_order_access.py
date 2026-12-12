@@ -20,7 +20,8 @@ def db():
     database = MockD1Database()
     for path in sorted((Path(__file__).parents[1] / "migrations").glob("*.sql")):
         database.conn.executescript(path.read_text())
-    database.conn.execute("INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)", (
+    database.conn.execute("INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
+                          "items_digest, currency, subtotal_minor, created_at) VALUES (?,?,?,?,?,?,?,?)", (
         "order-1", "request-1", "fingerprint", "catalogue", "digest", "aud", 100, 1,
     ))
     database.conn.commit()

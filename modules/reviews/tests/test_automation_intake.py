@@ -53,7 +53,9 @@ class Database:
 def setup(*, activation=50, watermark=5, confirmed=100):
     checkout, reviews = Database(ROOT / "migrations"), Database(MODULE / "migrations")
     c = checkout.db
-    c.execute("INSERT INTO orders VALUES ('order_1','request_1','fingerprint','v1','digest','aud',100,1)")
+    c.execute("INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
+              "items_digest, currency, subtotal_minor, created_at) "
+              "VALUES ('order_1','request_1','fingerprint','v1','digest','aud',100,1)")
     c.execute("INSERT INTO order_items VALUES ('order_1','product_1',1,'price_1',100,'[]')")
     c.execute(
         "INSERT INTO stripe_events (stripe_event_id,event_type,session_id,payload_json,received_at,"
@@ -203,7 +205,9 @@ def test_activation_snapshots_committed_outbox_and_never_reenrolls():
     # A genuinely later outbox commit in the same second is not lost to a
     # manufactured timestamp comparison; the monotonic source ID fences it.
     c = checkout.db
-    c.execute("INSERT INTO orders VALUES ('order_2','request_2','fingerprint','v1','digest','aud',100,1)")
+    c.execute("INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
+              "items_digest, currency, subtotal_minor, created_at) "
+              "VALUES ('order_2','request_2','fingerprint','v1','digest','aud',100,1)")
     c.execute("INSERT INTO order_items VALUES ('order_2','product_1',1,'price_1',100,'[]')")
     c.execute(
         "INSERT INTO stripe_events (stripe_event_id,event_type,session_id,payload_json,received_at,"

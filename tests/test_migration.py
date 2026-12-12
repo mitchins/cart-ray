@@ -10,7 +10,8 @@ def test_d1_migration_preserves_immutable_and_idempotent_boundaries():
     for migration in migrations:
         connection.executescript(migration.read_text())
     connection.execute(
-        "INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
+        "items_digest, currency, subtotal_minor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         ("cr_1", "request_1", "digest_1", "catalogue_1", "items_1", "aud", 2500, 1),
     )
     connection.execute(

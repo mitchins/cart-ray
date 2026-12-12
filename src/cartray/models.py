@@ -132,6 +132,11 @@ class CheckoutOrder:
     review_invitation_request_limit: int | None = None
     review_invitation_wording_version: str = REVIEW_INVITATION_WORDING_VERSION
     review_invitation_default_selected: bool = False
+    invoice_creation_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.invoice_creation_enabled) is not bool:
+            raise CheckoutValidationError("invoice_creation_enabled must be a bool")
 
 
 @dataclass(frozen=True)

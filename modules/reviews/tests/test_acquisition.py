@@ -36,7 +36,9 @@ class Database:
     def add_purchase(self, state="confirmed", payment="paid", amount=100, second=False):
         c = self.connection
         c.execute(
-            "INSERT INTO orders VALUES ('order_1','request_1','fingerprint','v1','digest','aud',?,1)",
+            "INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
+            "items_digest, currency, subtotal_minor, created_at) "
+            "VALUES ('order_1','request_1','fingerprint','v1','digest','aud',?,1)",
             (200 if second else 100,),
         )
         c.execute("INSERT INTO order_items VALUES ('order_1','product_1',1,'price_1',100,'[]')")
@@ -115,7 +117,9 @@ def test_session_mismatch_cannot_become_purchase_evidence():
 def test_free_line_in_paid_order_is_not_labelled_a_purchase():
     db = Database()
     c = db.connection
-    c.execute("INSERT INTO orders VALUES ('order_1','request_1','fingerprint','v1','digest','aud',100,1)")
+    c.execute("INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
+              "items_digest, currency, subtotal_minor, created_at) "
+              "VALUES ('order_1','request_1','fingerprint','v1','digest','aud',100,1)")
     c.execute("INSERT INTO order_items VALUES ('order_1','product_1',1,'price_1',100,'[]')")
     c.execute("INSERT INTO order_items VALUES ('order_1','product_free',1,'price_free',0,'[]')")
     c.execute(
@@ -137,7 +141,9 @@ def test_free_line_in_paid_order_is_not_labelled_a_purchase():
 def test_reconciled_purchase_requires_matching_confirmed_reconciliation():
     db = Database()
     c = db.connection
-    c.execute("INSERT INTO orders VALUES ('order_1','request_1','fingerprint','v1','digest','aud',100,1)")
+    c.execute("INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
+              "items_digest, currency, subtotal_minor, created_at) "
+              "VALUES ('order_1','request_1','fingerprint','v1','digest','aud',100,1)")
     c.execute("INSERT INTO order_items VALUES ('order_1','product_1',1,'price_1',100,'[]')")
     c.execute(
         "INSERT INTO checkout_sessions (order_id,state,external_session_id,projection_nonce,updated_at,"

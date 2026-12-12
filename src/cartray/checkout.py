@@ -41,8 +41,17 @@ class CheckoutService:
     browser_access_key: str | None = None
     merchant_id: str | None = None
     environment: str = "test"
+    invoice_creation_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        self._validate_invoice_policy()
+
+    def _validate_invoice_policy(self) -> None:
+        if type(self.invoice_creation_enabled) is not bool:
+            raise CheckoutValidationError("invoice_creation_enabled must be a bool")
 
     async def checkout(self, request: CheckoutRequest) -> CheckoutRedirect:
+        self._validate_invoice_policy()
         # The browser may request an opt-in, but cannot enable the merchant's
         # invitation policy. Unknown or absent server configuration is off.
         if not self.review_invitations_enabled and request.review_invitation_opt_in:
@@ -79,6 +88,7 @@ class CheckoutService:
             line_items=tuple((item.stripe_price_id, item.quantity) for item in order.items),
             success_url=success_url,
             cancel_url=self.cancel_url,
+            invoice_creation_enabled=order.invoice_creation_enabled,
             metadata=projection_metadata(
                 order_id=order.order_id,
                 catalogue_version=order.manifest_version,
@@ -161,6 +171,7 @@ class CheckoutService:
             }.get(wording_version),
             review_invitation_default_selected=self.review_invitation_default_selected,
             review_invitation_wording_version=wording_version,
+            invoice_creation_enabled=self.invoice_creation_enabled,
         )
 
 
