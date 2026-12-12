@@ -62,7 +62,9 @@ function readBrowserAttempt(configuration, storage) {
   const key = attemptKey(configuration);
   let raw;
   try { raw = storage?.getItem(key); } catch {
-    throw new Error("Browser checkout state could not be read. Retry when storage is available.");
+    const error = new Error("Browser checkout state could not be read. Retry when storage is available.");
+    error.storageRecoveryRequired = true;
+    throw error;
   }
   let attempt = attemptsFor(storage).get(key);
   const durable = raw !== null && raw !== undefined;

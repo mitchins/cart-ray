@@ -667,7 +667,8 @@ test('fresh-module unreadable submitted attempt is not absent: no writes or POST
   const opts=options(storage,{requestId:'checkout_new_after_refresh',fetchImpl:async(_url,request)=>{
     posts++;assert.equal(request.body,original);return response();
   }});
-  await assert.rejects(reloaded.createCheckoutAndStorePending({...opts,receiptOnly:true}),/could not be read/);
+  await assert.rejects(reloaded.createCheckoutAndStorePending({...opts,receiptOnly:true}),
+    error=>error.storageRecoveryRequired===true&&/could not be read/.test(error.message));
   assert.equal(posts,0);assert.equal(writes,0);assert.equal(storage.getItem(attemptKey),bytes);
   await reloaded.createCheckoutAndStorePending(opts);
   assert.equal(posts,1);assert.equal(loadBrowserAttempt(configuration,storage).payload.checkout_request_id,'checkout_native');
