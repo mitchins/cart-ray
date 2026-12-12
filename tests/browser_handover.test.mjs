@@ -1,0 +1,765 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createCheckoutAndStorePending, exchangeBrowserHandover, loadBrowserAttempt,
+  persistCart, processCheckoutReturn, reconcileBrowserAttempt, finishBrowserAttempt } from '../storefront/app.js';
+
+const configuration = { checkoutEnabled: true, apiBaseUrl: 'https://native.test/cartray' };
+const catalogue = { version: 'test-v1', products: [{product_key:'A', max_quantity:5}] };
+const proof = 'public-signed-proof';
+const path = `/order-access#token=${'A'.repeat(43)}`;
+const result = { checkout_url:'https://checkout.stripe.test/session', session_id:'cs_test_native', browser_proof:proof };
+const attemptKey = `cartray.browser-attempt.v1:${encodeURIComponent(configuration.apiBaseUrl)}`;
+const handoverKey = `${attemptKey}:cs_test_native`;
+
+function storageFixture() {
+  const data = new Map();
+  return {data, getItem:k=>data.get(k) ?? null, setItem:(k,v)=>data.set(k,v), removeItem:k=>data.delete(k)};
+}
+function options(storage, overrides={}) {
+  return {configuration, catalogueVersion:catalogue.version, cart:new Map([['A',1]]), revision:1,
+    requestId:'checkout_native', storage, reviewInvitationOptIn:true,
+    reviewInvitationWordingVersion:'review-invitation-v4', ...overrides};
+}
+function response(value=result) { return {ok:true, json:async()=>value}; }
+
+function nativeReturnDocument() {
+  class Element {
+    constructor(tag) {
+      this.tag=tag;this.children=[];this.dataset={};this.attributes={};this.listeners=new Map();
+      this.textContent='';this.hidden=false;
+    }
+    append(...nodes) {
+      for(const node of nodes){node.parent=this;this.children.push(node);}
+    }
+    replaceChildren(...nodes) {
+      this.children=[];this.append(...nodes);this.onReplaceChildren?.();
+    }
+    after(node) {
+      assert.ok(this.parent,'inserted return content must be attached to the document');
+      node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this)+1,0,node);
+    }
+    setAttribute(name,value) { this.attributes[name]=value; }
+    addEventListener(name,handler) { this.listeners.set(name,handler); }
+  }
+  const root=new Element('main');
+  const elements=new Map([
+    ['#status',new Element('p')],['#products',new Element('section')],['#cart',new Element('ul')],
+    ['#checkout',new Element('button')],['#continue-shopping',new Element('a')],
+    ['#review-invitation-opt-in',new Element('input')],
+  ]);
+  root.append(...elements.values());elements.get('#continue-shopping').hidden=true;
+  let finished;
+  const done=new Promise(resolve=>{finished=resolve;});
+  elements.get('#cart').onReplaceChildren=()=>{
+    if(elements.get('#status').textContent==='Your order is confirmed.')finished();
+  };
+  return {root,elements,done,document:{
+    querySelector:selector=>elements.get(selector)??null,
+    createElement:tag=>new Element(tag),
+  }};
+}
+
+async function withNativeStorefront(storage, fetchImpl, inspect, search='') {
+  const previous=new Map(['window','document','fetch','navigator'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  const fixture=nativeReturnDocument(), navigations=[], historyCalls=[];
+  fixture.elements.get('#checkout').textContent='Checkout';
+  try {
+    globalThis.window={CARTRAY_STOREFRONT:{...configuration,reviewInvitationsEnabled:true},localStorage:storage,
+      location:{pathname:'/shop/',search,assign:url=>navigations.push(url)},
+      history:{replaceState:(...args)=>historyCalls.push(args)},confirm:()=>false};
+    globalThis.document=fixture.document;
+    globalThis.fetch=async(url,request)=>url===`${configuration.apiBaseUrl}/catalogue`
+      ? response({...catalogue,products:[{...catalogue.products[0],max_quantity:1,title:'Item A',currency:'AUD',amount_minor:100}]})
+      : fetchImpl(url,request);
+    Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>action()}},configurable:true});
+    await import(`../storefront/app.js?native-checkout-boot=${crypto.randomUUID()}`);
+    await new Promise(setImmediate);
+    const add=fixture.elements.get('#products').children[0].children.find(node=>node.tag==='button');
+    await inspect({...fixture,add,navigations,historyCalls,
+      checkout:fixture.elements.get('#checkout'),permission:fixture.elements.get('#review-invitation-opt-in')});
+  } finally {
+    for(const [key,descriptor] of previous){
+      if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];
+    }
+  }
+}
+
+for(const reload of [false,true])test(`native lost-response retry freezes edits and reuses the exact request${reload?' after reload':''}`,async()=>{
+  const storage=storageFixture(), bodies=[];
+  const fetchImpl=async(url,request)=>{
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout`);
+    bodies.push(request.body);
+    if(bodies.length===1)throw Error('response lost after checkout may have started');
+    return response();
+  };
+  const retry=async({add,checkout,permission,navigations,elements})=>{
+    const frozen=storage.getItem(attemptKey), savedCart=storage.getItem('cartray.cart.v1');
+    assert.equal(add.disabled,true);assert.equal(permission.disabled,true);
+    assert.equal(checkout.disabled,false);assert.equal(checkout.textContent,'Resume checkout');
+    assert.match(elements.get('#status').textContent,/same request/);
+    await add.listeners.get('click')();
+    assert.equal(storage.getItem('cartray.cart.v1'),savedCart,'even a direct handler call cannot mutate the frozen cart');
+    assert.equal(storage.getItem(attemptKey),frozen);
+    await checkout.listeners.get('click')();
+    assert.deepEqual(navigations,[result.checkout_url]);
+    assert.equal(bodies.length,2);assert.equal(bodies[0],bodies[1]);
+    assert.equal(JSON.parse(storage.getItem(handoverKey)).proof,proof);
+  };
+  await withNativeStorefront(storage,fetchImpl,async fixture=>{
+    await fixture.add.listeners.get('click')();fixture.permission.checked=true;
+    await fixture.checkout.listeners.get('click')();
+    assert.equal(bodies.length,1);assert.deepEqual(fixture.navigations,[]);
+    if(!reload)await retry(fixture);
+  });
+  if(reload)await withNativeStorefront(storage,fetchImpl,retry);
+});
+
+for(const state of ['pending','confirmed','expired',null])test(`native cancelled checkout reconciles ${state??'unknown'} without a replacement request`,async()=>{
+  const storage=storageFixture();
+  persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  // Another tab's newer cart must not prevent explicit recovery or be overwritten by it.
+  persistCart(storage,catalogue.version,new Map([['A',1]]),2);
+  const newerCart=storage.getItem('cartray.cart.v1'), originalAttempt=storage.getItem(attemptKey);
+  const requests=[];
+  await withNativeStorefront(storage,async(url,request)=>{
+    requests.push({url,method:request?.method??'GET'});
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`);
+    return response({state});
+  },async({add,checkout,permission,navigations,historyCalls,elements})=>{
+    assert.equal(add.disabled,true);assert.equal(permission.disabled,true);
+    assert.equal(checkout.disabled,false);assert.equal(checkout.textContent,'Resume checkout');
+    assert.doesNotMatch(elements.get('#status').textContent,/cart is ready/i);
+    assert.equal(historyCalls.length,0);
+    await add.listeners.get('click')();
+    await checkout.listeners.get('click')();
+    assert.equal(storage.getItem('cartray.cart.v1'),newerCart);
+    assert.deepEqual(requests,[{url:`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`,method:'GET'}]);
+    if(state==='pending')assert.deepEqual(navigations,[result.checkout_url]);
+    else if(state)assert.deepEqual(navigations,[`/shop/?checkout=complete&session_id=${result.session_id}`]);
+    else {
+      assert.deepEqual(navigations,[]);assert.equal(add.disabled,true);assert.equal(checkout.disabled,false);
+      assert.equal(storage.getItem(attemptKey),originalAttempt);
+    }
+    if(state==='expired')assert.equal(storage.getItem(attemptKey),null);
+  },'?checkout=cancelled');
+});
+
+test('native unknown attempt storage freezes mutation and purchase until storage can be recovered',async()=>{
+  const storage=storageFixture();persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  const savedCart=storage.getItem('cartray.cart.v1'), read=storage.getItem;
+  storage.getItem=key=>{if(key===attemptKey)throw Error('storage unavailable');return read(key);};
+  await withNativeStorefront(storage,async()=>assert.fail('unknown state must not start or replace checkout'),async({add,checkout,permission,elements})=>{
+    assert.equal(add.disabled,true);assert.equal(permission.disabled,true);assert.equal(checkout.disabled,true);
+    assert.match(elements.get('#status').textContent,/Restore browser storage access/);
+    await add.listeners.get('click')();await checkout.listeners.get('click')();
+    assert.equal(storage.getItem('cartray.cart.v1'),savedCart);
+  });
+});
+
+test('native definitive checkout rejection restores editable controls',async()=>{
+  const storage=storageFixture();
+  await withNativeStorefront(storage,async(url)=>{
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout`);
+    return {ok:false,status:400,json:async()=>({error:'invalid cart'})};
+  },async({add,checkout,permission})=>{
+    await add.listeners.get('click')();await checkout.listeners.get('click')();
+    assert.equal(storage.getItem(attemptKey),null);
+    assert.equal(add.disabled,false);assert.equal(permission.disabled,false);assert.equal(checkout.disabled,false);
+    assert.equal(checkout.textContent,'Checkout');
+  });
+});
+
+test('native receipt-only retry displays its storage-recovery error and can later resume the original request',async()=>{
+  const storage=storageFixture(),setItem=storage.setItem,getItem=storage.getItem,removeItem=storage.removeItem;
+  let failNextRead=false,offeredPayload,posts=0;
+  await withNativeStorefront(storage,async(_url,request)=>{
+    posts++;assert.deepEqual(JSON.parse(request.body),offeredPayload);return response();
+  },async({add,checkout,navigations,elements})=>{
+    await add.listeners.get('click')();
+    storage.setItem=(key,value)=>{
+      if(key===attemptKey){offeredPayload??=JSON.parse(value).payload;throw Error('writes unavailable');}
+      return setItem(key,value);
+    };
+    storage.getItem=key=>{
+      if(key===attemptKey&&failNextRead){failNextRead=false;throw Error('cleanup readback unavailable');}
+      return getItem(key);
+    };
+    storage.removeItem=key=>{removeItem(key);if(key===attemptKey)failNextRead=true;};
+    window.confirm=()=>true;
+    await checkout.listeners.get('click')();
+    assert.equal(posts,0);assert.deepEqual(navigations,[]);
+    assert.match(elements.get('#status').textContent,/Restore browser storage access and retry/);
+    assert.equal(checkout.textContent,'Resume checkout');
+    storage.setItem=setItem;storage.getItem=getItem;storage.removeItem=removeItem;
+    await checkout.listeners.get('click')();
+    assert.equal(posts,1);assert.deepEqual(navigations,[result.checkout_url]);
+  });
+});
+
+test('a durable attempt retired by another tab cannot survive in the original tab cache',async()=>{
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const handover=storage.getItem(handoverKey);
+  const otherTab=await import(`../storefront/app.js?retiring-tab=${crypto.randomUUID()}`);
+  assert.equal(await otherTab.finishBrowserAttempt(configuration,storage,result.session_id),true);
+  assert.equal(loadBrowserAttempt(configuration,storage),null);
+  assert.equal(storage.getItem(handoverKey),handover);
+  await createCheckoutAndStorePending(options(storage,{requestId:'checkout_later_explicit_purchase',fetchImpl:async(_url,request)=>{
+    assert.equal(JSON.parse(request.body).checkout_request_id,'checkout_later_explicit_purchase');
+    return response({...result,session_id:'cs_test_later'});
+  }}));
+});
+
+for(const removal of ['before click','while acquiring lock'])test(`native Resume cannot recreate an attempt retired ${removal}`,async()=>{
+  const storage=storageFixture();persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  await withNativeStorefront(storage,async()=>assert.fail('retired Resume must not make any request'),async({checkout,elements,navigations})=>{
+    assert.equal(checkout.textContent,'Resume checkout');
+    if(removal==='before click')storage.removeItem(attemptKey);
+    else navigator.locks.request=async(_key,action)=>{storage.removeItem(attemptKey);return action();};
+    const setItem=storage.setItem;let writes=0;
+    storage.setItem=(key,value)=>{writes++;setItem(key,value);};
+    await checkout.listeners.get('click')();
+    assert.equal(writes,0);assert.equal(storage.getItem(attemptKey),null);assert.deepEqual(navigations,[]);
+    assert.match(elements.get('#status').textContent,/Reload to recover its receipt/);
+  });
+});
+
+test('an expected attempt cannot resume a different shared checkout',async()=>{
+  const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const original=storage.getItem(attemptKey);
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{expectedRequestId:'checkout_other',
+    fetchImpl:async()=>assert.fail('must reject mismatched ownership before reconciliation')})),/previous checkout changed/);
+  assert.equal(storage.getItem(attemptKey),original);
+});
+
+test('a captured legacy retry cannot acquire existing browser authority even with the same request ID',async()=>{
+  for(const knownSession of [false,true]){
+    const storage=storageFixture();
+    const prepared=createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>{
+      if(!knownSession)throw Error('lost response');
+      return response();
+    }}));
+    if(knownSession)await prepared;else await assert.rejects(prepared,/lost response/);
+    const original=[...storage.data];
+    await assert.rejects(createCheckoutAndStorePending(options(storage,{
+      expectedRequestId:'checkout_native',legacyAttempt:true,receiptOnly:true,
+      fetchImpl:async()=>assert.fail('legacy authority mismatch must stop before reconciliation or submission'),
+    })),error=>error.receiptRecoveryRequired===true);
+    assert.deepEqual([...storage.data],original);
+  }
+});
+
+test('the captured legacy payload remains exact under the submission lock for known and sessionless attempts',async()=>{
+  const changes={
+    unchanged:()=>{},
+    wording:saved=>{saved.payload.review_invitation_wording_version='review-invitation-v3';},
+    permission:saved=>{saved.payload.review_invitation_opt_in=false;},
+    items:saved=>{saved.payload.items[0].quantity=2;},
+    manifest:saved=>{saved.payload.manifest_version='changed-catalogue';},
+    extra:saved=>{saved.payload.invoice_creation=true;},
+    revision:saved=>{saved.revision++;},
+    snapshot:saved=>{saved.items=[['A',2]];},
+  };
+  for(const knownSession of [false,true])for(const [change,mutate] of Object.entries(changes)){
+    const storage=storageFixture();
+    const prepared=createCheckoutAndStorePending(options(storage,{legacyAttempt:true,fetchImpl:async()=>{
+      if(!knownSession)throw Error('lost legacy response');
+      return response({...result,browser_proof:undefined});
+    }}));
+    if(knownSession)await prepared;else await assert.rejects(prepared,/lost legacy response/);
+    const saved=JSON.parse(storage.getItem(attemptKey)),originalPayload=JSON.stringify(saved.payload);
+    mutate(saved);storage.setItem(attemptKey,JSON.stringify(saved));
+    const bytes=[...storage.data],fresh=await import(`../storefront/app.js?legacy-lock=${crypto.randomUUID()}`);
+    let calls=0;
+    const resumed=fresh.createCheckoutAndStorePending(options(storage,{
+      expectedRequestId:'checkout_native',legacyAttempt:true,fetchImpl:async(_url,request)=>{
+        calls++;
+        assert.equal(change,'unchanged','a changed legacy contract must stop before any request');
+        if(knownSession){assert.notEqual(request?.method,'POST');return response({state:'pending'});}
+        assert.equal(request.body,originalPayload);return response({...result,browser_proof:undefined});
+      },
+    }));
+    if(change==='unchanged'){assert.equal((await resumed).sessionId,result.session_id);assert.equal(calls,1);}
+    else{
+      await assert.rejects(resumed,error=>error.receiptRecoveryRequired===true);
+      assert.equal(calls,0);assert.deepEqual([...storage.data],bytes);
+    }
+  }
+});
+
+for(const arrival of ['before click','while acquiring lock'])test(`native fresh checkout cannot adopt another tab's order arriving ${arrival}`,async()=>{
+  const otherStorage=storageFixture();
+  await createCheckoutAndStorePending(options(otherStorage,{cart:new Map([['A',2]]),revision:2,
+    requestId:'checkout_other_tab',fetchImpl:async()=>response()}));
+  const otherAttempt=otherStorage.getItem(attemptKey),storage=storageFixture(),requests=[];
+  await withNativeStorefront(storage,async(url,request)=>{
+    requests.push({url,method:request?.method??'GET'});
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`);
+    return response({state:'pending'});
+  },async({add,checkout,elements,navigations})=>{
+    await add.listeners.get('click')();
+    assert.equal(checkout.textContent,'Checkout');
+    const currentCart=storage.getItem('cartray.cart.v1'),setItem=storage.setItem;
+    let writes=0;
+    storage.setItem=(key,value)=>{writes++;return setItem(key,value);};
+    if(arrival==='before click')setItem(attemptKey,otherAttempt);
+    else navigator.locks.request=async(_key,action)=>{setItem(attemptKey,otherAttempt);return action();};
+    await checkout.listeners.get('click')();
+    assert.equal(writes,0);assert.deepEqual(requests,[]);assert.deepEqual(navigations,[]);
+    assert.equal(storage.getItem(attemptKey),otherAttempt);
+    assert.equal(storage.getItem('cartray.cart.v1'),currentCart);
+    assert.equal(checkout.textContent,'Resume checkout');
+    assert.match(elements.get('#status').textContent,/Select Resume checkout/);
+    navigator.locks.request=async(_key,action)=>action();
+    await checkout.listeners.get('click')();
+    assert.deepEqual(requests,[{url:`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`,method:'GET'}]);
+    assert.deepEqual(navigations,[result.checkout_url]);
+    assert.equal(storage.getItem('cartray.cart.v1'),currentCart,'explicit resume preserves the newer cart');
+  });
+});
+
+for(const stall of ['fetch','body'])test(`checkout ${stall} deadline releases the lock for an earlier receipt and retains the exact pending request`,{timeout:1000},async t=>{
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const earlierHandover=storage.getItem(handoverKey);
+  assert.equal(await finishBrowserAttempt(configuration,storage,result.session_id),true);
+  const cart=new Map([['A',2]]);persistCart(storage,catalogue.version,cart,2);
+  let signal,firstBody,notifyStarted;
+  const postStarted=new Promise(resolve=>{notifyStarted=resolve;});
+  t.mock.timers.enable({apis:['setTimeout']});
+  const pendingOptions=options(storage,{cart,revision:2,requestId:'checkout_after_earlier_order',fetchImpl:async(_url,request)=>{
+    signal=request.signal;firstBody=request.body;notifyStarted();
+    return stall==='fetch'?new Promise(()=>{}):{ok:true,json:()=>new Promise(()=>{})};
+  }});
+  const timedOut=assert.rejects(createCheckoutAndStorePending(pendingOptions),/timed out.*same request/);
+  await Promise.race([postStarted,timedOut.then(()=>assert.fail('checkout must reach the provider before timing out'))]);
+  assert.ok(signal,'the checkout POST must start before its deadline is advanced');
+  const submitted=storage.getItem(attemptKey);
+  assert.equal(JSON.parse(submitted).phase,'submitted');
+  const earlierReceipt=processCheckoutReturn({configuration,sessionId:result.session_id,storage,catalogue,cart,revision:2,
+    poll:async()=>({state:'confirmed',receipt:{currency:'aud',items:[{product_key:'A',quantity:1,unit_amount_minor:100}]}}),
+    fetchImpl:async(url,request)=>{
+      assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);
+      assert.equal(JSON.parse(request.body).session_id,result.session_id);
+      return response({path});
+    }});
+  await new Promise(setImmediate);
+  t.mock.timers.tick(30_000);
+  const [,receipt]=await Promise.all([timedOut,earlierReceipt]);
+  assert.equal(signal.aborted,true);assert.equal(receipt.state,'confirmed');assert.equal(receipt.accessPath,path);
+  assert.equal(receipt.cleared,false);assert.equal(cart.get('A'),2);
+  assert.equal(storage.getItem(handoverKey),earlierHandover);
+  assert.equal(storage.getItem(attemptKey),submitted,'earlier receipt cleanup must not consume the newer request');
+  let retries=0;
+  await createCheckoutAndStorePending({...pendingOptions,fetchImpl:async(_url,request)=>{
+    retries++;assert.equal(request.body,firstBody);
+    return response({...result,session_id:'cs_test_after_earlier_order'});
+  }});
+  assert.equal(retries,1);
+});
+
+for(const stall of ['fetch','body'])test(`status ${stall} timeout releases the attempt lock without retiring the order`,{timeout:1000},async()=>{
+  const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  let signal;
+  const reconciliation=reconcileBrowserAttempt(configuration,storage,async(_url,request)=>{
+    signal=request.signal;
+    return stall==='fetch'?new Promise(()=>{}):{ok:true,json:()=>new Promise(()=>{})};
+  },5);
+  const retirement=finishBrowserAttempt(configuration,storage,result.session_id);
+  const [status,retired]=await Promise.all([reconciliation,retirement]);
+  assert.equal(status.state,null);assert.equal(status.sessionId,result.session_id);
+  assert.equal(signal.aborted,true);assert.equal(retired,true,'only the queued explicit retirement consumes the attempt');
+  assert.ok(storage.getItem(handoverKey));
+});
+
+for(const stall of ['fetch','body'])test(`native confirmed receipt survives a stalled access ${stall}`,async t=>{
+  const storage=storageFixture();persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const handover=storage.getItem(handoverKey);let signal;
+  t.mock.timers.enable({apis:['setTimeout']});
+  await withNativeStorefront(storage,async(url,request)=>{
+    if(url.endsWith('/checkout-status?session_id='+result.session_id))return response({state:'confirmed',
+      receipt:{currency:'aud',items:[{product_key:'A',quantity:1,unit_amount_minor:100}]}});
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);signal=request.signal;
+    return stall==='fetch'?new Promise(()=>{}):{ok:true,json:()=>new Promise(()=>{})};
+  },async({elements,root})=>{
+    assert.ok(signal,'the exchange must have begun before advancing its deadline');
+    t.mock.timers.tick(5000);await new Promise(setImmediate);
+    assert.equal(signal.aborted,true);assert.equal(elements.get('#status').textContent,'Your order is confirmed.');
+    assert.ok(root.children.some(node=>node.attributes['aria-label']==='Purchased items'));
+    assert.equal(root.children.some(node=>node.textContent==='Access your purchase'),false);
+    assert.equal(storage.getItem(handoverKey),handover);
+  },`?checkout=complete&session_id=${result.session_id}`);
+});
+
+test('failed submitted-state persistence requires storage recovery without offering a broken receipt-only fallback',async()=>{
+  const storage=storageFixture(), setItem=storage.setItem;let posts=0;
+  storage.setItem=(key,value)=>{
+    if(key===attemptKey&&JSON.parse(value).phase==='submitted')throw Error('cannot persist submitted phase');
+    setItem(key,value);
+  };
+  const opts=options(storage,{fetchImpl:async()=>{posts++;return response();}});
+  for(const receiptOnly of [false,true])await assert.rejects(createCheckoutAndStorePending({...opts,receiptOnly}),
+    error=>error.storageRecoveryRequired===true&&error.receiptOnlyAvailable!==true);
+  assert.equal(posts,0);assert.equal(JSON.parse(storage.getItem(attemptKey)).phase,'prepared');
+  storage.setItem=setItem;
+  await createCheckoutAndStorePending(opts);assert.equal(posts,1);
+  assert.ok(JSON.parse(storage.getItem(attemptKey)).payload.browser_challenge,'recovery does not silently downgrade the attempt');
+});
+
+test('later write failures cannot downgrade a durable prepared attempt, including after reload',async()=>{
+  const storage=storageFixture(),setItem=storage.setItem;let posts=0;
+  storage.setItem=(key,value)=>{
+    if(key===attemptKey&&JSON.parse(value).phase==='submitted')throw Error('submitted write unavailable');
+    return setItem(key,value);
+  };
+  const opts=options(storage,{fetchImpl:async()=>{posts++;return response();}});
+  await assert.rejects(createCheckoutAndStorePending(opts),error=>error.storageRecoveryRequired===true);
+  const original=storage.getItem(attemptKey),originalPayload=JSON.parse(original).payload;
+  assert.equal(JSON.parse(original).phase,'prepared');assert.ok(originalPayload.browser_challenge);
+  storage.setItem=()=>{throw Error('all writes now unavailable');};
+  const reloaded=await import(`../storefront/app.js?prepared-reload=${crypto.randomUUID()}`);
+  for(const create of [createCheckoutAndStorePending,reloaded.createCheckoutAndStorePending]){
+    for(const receiptOnly of [false,true])await assert.rejects(create({...opts,receiptOnly}),
+      error=>error.storageRecoveryRequired===true&&error.receiptOnlyAvailable!==true);
+  }
+  assert.equal(posts,0);assert.equal(storage.getItem(attemptKey),original);
+  storage.setItem=setItem;const bodies=[];
+  await assert.rejects(reloaded.createCheckoutAndStorePending({...opts,fetchImpl:async(_url,request)=>{
+    posts++;bodies.push(request.body);throw Error('response lost after successful submission');
+  }}));
+  const recovered=await import(`../storefront/app.js?prepared-recovery=${crypto.randomUUID()}`);
+  await recovered.createCheckoutAndStorePending({...opts,receiptOnly:true,fetchImpl:async(_url,request)=>{
+    posts++;bodies.push(request.body);return response();
+  }});
+  assert.equal(posts,2);assert.equal(bodies[0],bodies[1]);assert.deepEqual(JSON.parse(bodies[0]),originalPayload);
+  assert.equal(JSON.parse(storage.getItem(handoverKey)).verifier,JSON.parse(original).verifier);
+});
+
+test('a prepared write that takes effect before throwing must be recovered before any receipt-only submission',async()=>{
+  const storage=storageFixture(),setItem=storage.setItem;let posts=0;
+  storage.setItem=(key,value)=>{setItem(key,value);throw Error('write completed but acknowledgement failed');};
+  const opts=options(storage,{fetchImpl:async()=>{posts++;return response();}});
+  for(const receiptOnly of [false,true])await assert.rejects(createCheckoutAndStorePending({...opts,receiptOnly}),
+    error=>error.storageRecoveryRequired===true&&error.receiptOnlyAvailable!==true);
+  assert.equal(posts,0);
+  const prepared=JSON.parse(storage.getItem(attemptKey));assert.ok(prepared.payload.browser_challenge);
+  storage.setItem=setItem;
+  await createCheckoutAndStorePending({...opts,fetchImpl:async(_url,request)=>{
+    posts++;assert.deepEqual(JSON.parse(request.body),prepared.payload);return response();
+  }});
+  assert.equal(posts,1);
+});
+
+test('exchange sends only the persisted handover wire contract as a JSON POST',async()=>{
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const bytes=storage.getItem(handoverKey),persisted=JSON.parse(bytes);let exchanges=0;
+  const access=await exchangeBrowserHandover(configuration,storage,persisted.sessionId,async(url,request)=>{
+    exchanges++;
+    assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);
+    assert.equal(request.method,'POST');assert.equal(new Headers(request.headers).get('Content-Type'),'application/json');
+    assert.equal(request.cache,'no-store');assert.equal(typeof request.body,'string');
+    assert.deepEqual(JSON.parse(request.body),{
+      session_id:persisted.sessionId,verifier:persisted.verifier,proof:persisted.proof,
+    });
+    return response({path});
+  });
+  assert.equal(access,path);assert.equal(exchanges,1);assert.equal(storage.getItem(handoverKey),bytes);
+});
+
+test('actual native boot keeps the confirmed receipt after a lost exchange and adds local access on refresh without checkout POST',async()=>{
+  const storage=storageFixture();
+  persistCart(storage,catalogue.version,new Map([['A',1]]),1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const handoverBytes=storage.getItem(handoverKey);
+  const receipt={order_reference:'cr_'+'a'.repeat(32),currency:'aud',
+    items:[{product_key:'A',quantity:2,unit_amount_minor:1250}]};
+  const nativeCatalogue={...catalogue,products:[{...catalogue.products[0],title:'Purchased course',currency:'AUD',amount_minor:9500}]};
+  const previous=new Map(['window','document','fetch'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  const requests=[],exchangeBodies=[];let exchanges=0;
+  try{
+    for(const refreshed of [false,true]){
+      const fixture=nativeReturnDocument();const historyCalls=[];
+      const location={pathname:'/purchase-return/',search:`?checkout=complete&session_id=${result.session_id}`,
+        assign:()=>assert.fail('a return must not navigate back to checkout')};
+      globalThis.window={CARTRAY_STOREFRONT:configuration,localStorage:storage,location,
+        history:{replaceState:(...args)=>historyCalls.push(args)},confirm:()=>assert.fail('return must not start a checkout')};
+      globalThis.document=fixture.document;
+      globalThis.fetch=async(url,request)=>{
+        requests.push({url,method:request?.method??'GET'});
+        if(url===`${configuration.apiBaseUrl}/catalogue`)return response(nativeCatalogue);
+        if(url===`${configuration.apiBaseUrl}/checkout-status?session_id=${result.session_id}`)return response({state:'confirmed',receipt});
+        if(url===`${configuration.apiBaseUrl}/checkout-access`){
+          exchanges++;exchangeBodies.push(request.body);
+          if(!refreshed)throw Error('lost exchange response');
+          return response({path});
+        }
+        assert.fail(`unexpected return request: ${url}`);
+      };
+      let timeout;
+      try{
+        await Promise.race([
+          (async()=>{
+            await import(`../storefront/app.js?native-return-boot=${crypto.randomUUID()}`);
+            await fixture.done;
+          })(),
+          new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('native return boot did not finish')),2000);}),
+        ]);
+      }finally{clearTimeout(timeout);}
+      const status=fixture.elements.get('#status');
+      assert.equal(status.textContent,'Your order is confirmed.');assert.equal(status.hidden,false);
+      const receipts=fixture.root.children.filter(node=>node.tag==='ul'&&node.attributes['aria-label']==='Purchased items');
+      assert.equal(receipts.length,1);assert.equal(receipts[0].hidden,false);
+      assert.equal(receipts[0].children.length,1);
+      assert.match(receipts[0].children[0].textContent,/^Purchased course × 2 .*12\.50/);
+      assert.doesNotMatch(receipts[0].children[0].textContent,/95\.00/);
+      assert.ok(fixture.root.children.some(node=>node.textContent===`Order reference: ${receipt.order_reference}`));
+      const accessLinks=fixture.root.children.filter(node=>node.tag==='a'&&node.textContent==='Access your purchase');
+      assert.equal(accessLinks.length,refreshed?1:0);
+      if(refreshed){
+        assert.equal(accessLinks[0].href,path);assert.match(accessLinks[0].href,/^\/order-access#token=[A-Za-z0-9_-]{43}$/);
+        assert.equal(accessLinks[0].referrerPolicy,'no-referrer');assert.equal(accessLinks[0].hidden,false);
+      }
+      assert.equal(fixture.elements.get('#continue-shopping').hidden,false);
+      assert.equal(historyCalls.length,0,'keep the public return session available for refresh');
+      assert.equal(storage.getItem(handoverKey),handoverBytes);
+      assert.equal(storage.getItem('cartray.pending-checkout.v1'),null);
+    }
+    assert.equal(exchanges,2);assert.equal(exchangeBodies[0],exchangeBodies[1]);
+    assert.equal(requests.filter(request=>request.method==='POST'&&request.url===`${configuration.apiBaseUrl}/checkout`).length,0);
+    assert.deepEqual(requests.map(request=>request.method),['GET','GET','POST','GET','GET','POST']);
+  }finally{
+    for(const [key,descriptor] of previous){
+      if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];
+    }
+  }
+});
+
+test('32-byte verifier and exact frozen payload are persisted and read back before POST', async()=>{
+  const storage=storageFixture();
+  let count=0;
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async(_url,request)=>{
+    count++;
+    const attempt=JSON.parse(storage.getItem(attemptKey));
+    assert.equal(attempt.phase,'submitted');
+    assert.deepEqual(JSON.parse(request.body),attempt.payload);
+    const bytes=Buffer.from(attempt.verifier,'base64url');
+    assert.equal(bytes.length,32);
+    assert.equal(Buffer.from(await crypto.subtle.digest('SHA-256',bytes)).toString('base64url'),attempt.payload.browser_challenge);
+    return response();
+  }}));
+  assert.equal(count,1);
+  const handover=JSON.parse(storage.getItem(handoverKey));
+  assert.equal(handover.proof,proof);assert.equal(handover.sessionId,result.session_id);
+  assert.equal(handover.verifier,loadBrowserAttempt(configuration,storage).verifier);
+});
+
+test('ambiguous POST, refresh, parallel retries, and changed permission keep one exact attempt',async()=>{
+  const storage=storageFixture();const bodies=[];
+  const fetchImpl=async(_url,request)=>{
+    if(request?.method!=='POST')return response({state:'pending'});
+    bodies.push(request.body);if(bodies.length===1)throw Error('lost POST response');return response();
+  };
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  const reloaded=await import(`../storefront/app.js?reload=${crypto.randomUUID()}`);
+  const retries=await Promise.all([
+    reloaded.createCheckoutAndStorePending(options(storage,{fetchImpl,requestId:'checkout_new',reviewInvitationOptIn:false})),
+    createCheckoutAndStorePending(options(storage,{fetchImpl,requestId:'checkout_other'})),
+  ]);
+  assert.equal(bodies.length,2);assert.equal(bodies[0],bodies[1]);assert.deepEqual(retries[0],retries[1]);
+  assert.equal(JSON.parse(bodies[1]).review_invitation_wording_version,'review-invitation-v4');
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl,cart:new Map([['A',2]]),revision:2})),/previous checkout/);
+  assert.equal(bodies.length,2);
+});
+
+test('pre-POST storage write or readback failures offer receipt-only without sending',async()=>{
+  for(const failure of ['unavailable','write','readback']){
+    let sends=0;const storage=failure==='unavailable'?null:storageFixture();
+    if(failure==='write')storage.setItem=()=>{throw Error('denied');};
+    if(failure==='readback')storage.getItem=()=>null;
+    const opts=options(storage,{configuration:{...configuration,apiBaseUrl:`https://${failure}.test`},
+      fetchImpl:async(_url,request)=>{
+        sends++;assert.equal(JSON.parse(request.body).browser_challenge,undefined);
+        if(storage)assert.equal(storage.data.size,0,'unverified pre-POST bytes must be removed before receipt-only submission');
+        return response({...result,browser_proof:undefined});
+      }});
+    await assert.rejects(createCheckoutAndStorePending(opts),e=>e.receiptOnlyAvailable===true);
+    assert.equal(sends,0);
+    await createCheckoutAndStorePending({...opts,receiptOnly:true});assert.equal(sends,1);
+  }
+});
+
+test('post-POST storage failure blocks navigation and never downgrades or automatically resubmits',async()=>{
+  const storage=storageFixture();const setItem=storage.setItem;
+  let posts=0,fail=true;
+  storage.setItem=(key,value)=>{if(key===handoverKey&&fail)throw Error('full');setItem(key,value);};
+  const opts=options(storage,{fetchImpl:async(_url,request)=>{
+    if(request?.method!=='POST')return response({state:'pending'});
+    posts++;return response();
+  }});
+  await assert.rejects(createCheckoutAndStorePending(opts),error=>!error.receiptOnlyAvailable);
+  assert.equal(posts,1);assert.equal(storage.getItem(handoverKey),null);
+  await assert.rejects(createCheckoutAndStorePending({...opts,receiptOnly:true}));assert.equal(posts,1);
+  fail=false;
+  await createCheckoutAndStorePending(opts);assert.equal(posts,1);
+  assert.equal(JSON.parse(storage.getItem(handoverKey)).proof,proof);
+});
+
+test('confirmation consumes cart marker but refresh and lost exchange response retain handover; changed cart survives',async()=>{
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const cart=new Map([['A',2]]);persistCart(storage,catalogue.version,cart,2);
+  let exchanges=0;const bodies=[];
+  const args={configuration,sessionId:result.session_id,storage,catalogue,cart,revision:2,
+    poll:async()=>({state:'confirmed',receipt:{currency:'aud',items:[{product_key:'A',quantity:1,unit_amount_minor:100}]}}),
+    fetchImpl:async(url,request)=>{assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);
+      assert.equal(request.cache,'no-store');bodies.push(request.body);exchanges++;
+      if(exchanges===1)throw Error('lost exchange response');return response({path});}};
+  const first=await processCheckoutReturn(args);assert.equal(first.accessPath,undefined);assert.equal(first.cleared,false);
+  assert.equal(cart.get('A'),2);assert.equal(storage.getItem('cartray.pending-checkout.v1'),null);
+  assert.ok(storage.getItem(handoverKey));
+  const reloaded=await import(`../storefront/app.js?return=${crypto.randomUUID()}`);
+  const second=await reloaded.processCheckoutReturn(args);assert.equal(second.accessPath,path);
+  assert.deepEqual(bodies[0],bodies[1]);assert.equal(cart.get('A'),2);
+  assert.ok(storage.getItem(handoverKey));
+});
+
+test('absent/corrupt state is receipt-only; expired/rejected exchange never becomes session-only grant',async()=>{
+  for(const raw of [null,'{','{}',JSON.stringify({sessionId:'cs_other',verifier:'A'.repeat(43),proof})]){
+    const storage=storageFixture();if(raw)storage.setItem(handoverKey,raw);
+    let sends=0;
+    assert.equal(await exchangeBrowserHandover(configuration,storage,result.session_id,async()=>{sends++;return response({path});}),null);
+    assert.equal(sends,0);
+  }
+  const storage=storageFixture();
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  for(const reply of [{ok:false,status:404},{ok:false,status:429},response({path:'https://evil.test/#token=x'}),response({path:'/order-access?token=x'})]){
+    assert.equal(await exchangeBrowserHandover(configuration,storage,result.session_id,async()=>reply),null);
+  }
+  assert.ok(storage.getItem(handoverKey));
+});
+
+test('corrupted or lost pre-POST verifier cannot silently create a new attempt',async()=>{
+  for(const value of ['{}','{']){
+    const storage=storageFixture();storage.setItem(attemptKey,value);
+    await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:()=>assert.fail('must not POST')})),/receipt recovery/);
+  }
+  const storage=storageFixture();
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>{throw Error('lost');}})));
+  const attempt=JSON.parse(storage.getItem(attemptKey));attempt.verifier='A'.repeat(43);storage.setItem(attemptKey,JSON.stringify(attempt));
+  const reloaded=await import(`../storefront/app.js?corrupt=${crypto.randomUUID()}`);
+  await assert.rejects(reloaded.createCheckoutAndStorePending(options(storage,{fetchImpl:()=>assert.fail('must not POST')})),/corrupt/);
+});
+
+test('fresh-module unreadable submitted attempt is not absent: no writes or POST, then same-ID recovery',async()=>{
+  const storage=storageFixture();let original;
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async(_url,request)=>{
+    original=request.body;throw Error('lost response');
+  }})));
+  const bytes=storage.getItem(attemptKey);
+  const reloaded=await import(`../storefront/app.js?unreadable=${crypto.randomUUID()}`);
+  const getItem=storage.getItem,setItem=storage.setItem;let failRead=true,writes=0,posts=0;
+  storage.getItem=key=>{if(failRead){failRead=false;throw Error('transient read failure');}return getItem(key);};
+  storage.setItem=(key,value)=>{writes++;return setItem(key,value);};
+  const opts=options(storage,{requestId:'checkout_new_after_refresh',fetchImpl:async(_url,request)=>{
+    posts++;assert.equal(request.body,original);return response();
+  }});
+  await assert.rejects(reloaded.createCheckoutAndStorePending({...opts,receiptOnly:true}),
+    error=>error.storageRecoveryRequired===true&&/could not be read/.test(error.message));
+  assert.equal(posts,0);assert.equal(writes,0);assert.equal(storage.getItem(attemptKey),bytes);
+  await reloaded.createCheckoutAndStorePending(opts);
+  assert.equal(posts,1);assert.equal(loadBrowserAttempt(configuration,storage).payload.checkout_request_id,'checkout_native');
+});
+
+test('native localStorage property getter failure stays unknown across fresh reload and receipt-only choice',async()=>{
+  const storage=storageFixture();let denied=false,original,posts=0;
+  const previousWindow=globalThis.window;
+  globalThis.window={get localStorage(){if(denied)throw Error('property access denied');return storage;}};
+  try{
+    const before=await import(`../storefront/app.js?native-before=${crypto.randomUUID()}`);
+    await assert.rejects(before.createCheckoutAndStorePending(options(before.browserStorage(),{fetchImpl:async(_url,request)=>{
+      original=request.body;posts++;throw Error('lost POST response');
+    }})));
+    const bytes=storage.getItem(attemptKey);const allBytes=[...storage.data];
+    denied=true;
+    const reloaded=await import(`../storefront/app.js?native-denied=${crypto.randomUUID()}`);
+    const unknown=reloaded.browserStorage();
+    assert.notEqual(unknown,null);assert.throws(()=>unknown.getItem(attemptKey),/unknown/);
+    await assert.rejects(reloaded.createCheckoutAndStorePending(options(unknown,{
+      receiptOnly:true,requestId:'checkout_replacement_after_property_failure',
+      fetchImpl:async()=>{posts++;assert.fail('must not POST while storage acquisition is unknown');},
+    })),/could not be read/);
+    assert.equal(posts,1);assert.equal(storage.getItem(attemptKey),bytes);assert.deepEqual([...storage.data],allBytes);
+    denied=false;
+    await reloaded.createCheckoutAndStorePending(options(reloaded.browserStorage(),{
+      requestId:'checkout_should_not_replace_original',receiptOnly:true,fetchImpl:async(_url,request)=>{
+        posts++;assert.equal(request.body,original);return response();
+      },
+    }));
+    assert.equal(posts,2);assert.equal(reloaded.loadBrowserAttempt(configuration,storage).payload.checkout_request_id,'checkout_native');
+  }finally{
+    if(previousWindow===undefined)delete globalThis.window;else globalThis.window=previousWindow;
+  }
+});
+
+test('legacy receipt-only attempt persists its submitted phase and returned session without a retroactive grant',async()=>{
+  const storage=storageFixture();let posts=0;
+  const fetchImpl=async(_url,request)=>{
+    if(request?.method!=='POST')return response({state:'pending'});
+    posts++;assert.equal(JSON.parse(request.body).browser_challenge,undefined);
+    assert.equal(loadBrowserAttempt(configuration,storage).phase,'submitted');
+    return response({...result,browser_proof:undefined});
+  };
+  await createCheckoutAndStorePending(options(storage,{legacyAttempt:true,fetchImpl}));
+  const saved=JSON.parse(storage.getItem(attemptKey));
+  assert.equal(saved.checkout.sessionId,result.session_id);assert.equal(saved.verifier,undefined);
+  assert.equal(saved.payload.browser_challenge,undefined);assert.equal(saved.checkout.proof,undefined);
+  assert.equal(storage.getItem(handoverKey),null);
+  const reloaded=await import(`../storefront/app.js?legacy=${crypto.randomUUID()}`);
+  await reloaded.createCheckoutAndStorePending(options(storage,{requestId:'checkout_new',fetchImpl}));
+  assert.equal(posts,1);
+});
+
+test('known sessions resume only while pending; confirmed recover receipts; unknown never POSTs or retires',async()=>{
+  for(const state of ['pending','confirmed',null]){
+    const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+    const bytes=storage.getItem(attemptKey);let posts=0;
+    const fetchImpl=async(url,request)=>{
+      if(request?.method==='POST'){posts++;assert.fail('must not replace a known session');}
+      assert.match(url,/checkout-status\?session_id=cs_test_native$/);
+      return state?response({state}):{ok:false,status:503};
+    };
+    if(state===null){
+      await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})),/status is unknown/);
+      assert.equal(storage.getItem(attemptKey),bytes);
+    }else{
+      const checkout=await createCheckoutAndStorePending(options(storage,{fetchImpl}));
+      if(state==='pending')assert.equal(checkout.url,result.checkout_url);
+      else{assert.equal(checkout.state,'confirmed');assert.equal(checkout.sessionId,result.session_id);assert.equal(checkout.url,undefined);}
+    }
+    assert.equal(posts,0);assert.ok(storage.getItem(attemptKey));
+  }
+});
+
+test('only matching authoritative expiry retires a known attempt and permits a later explicit new purchase',async()=>{
+  const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  let posts=0;
+  const expired=await createCheckoutAndStorePending(options(storage,{fetchImpl:async(_url,request)=>{
+    assert.notEqual(request?.method,'POST');return response({state:'expired'});
+  }}));
+  assert.equal(expired.state,'expired');assert.equal(storage.getItem(attemptKey),null);
+  await createCheckoutAndStorePending(options(storage,{requestId:'checkout_second',revision:2,fetchImpl:async(_url,request)=>{
+    posts++;assert.equal(JSON.parse(request.body).checkout_request_id,'checkout_second');return response();
+  }}));
+  assert.equal(posts,1);
+  const newer=JSON.parse(storage.getItem(attemptKey));newer.checkout.sessionId='cs_test_newer';
+  const newerBytes=JSON.stringify(newer);
+  await reconcileBrowserAttempt(configuration,storage,async()=>{
+    storage.setItem(attemptKey,newerBytes);return response({state:'expired'});
+  });
+  assert.equal(storage.getItem(attemptKey),newerBytes);
+});
+
