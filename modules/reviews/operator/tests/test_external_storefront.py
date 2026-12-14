@@ -133,7 +133,12 @@ def backend_for_visibility(p, visibility):
     nodes, _ = graph(p)
     bindings = [{**b, **({"database_id": b["id"]} if b["type"] == "d1" else {})}
                 for b in nodes["source"]["bindings"]]
-    p.api = SimpleNamespace(query=lambda database, sql, params=(): [{"present": 0}],
+    def query(database, sql, params=()):
+        if "pragma_table_info" in sql:
+            return [{'name': 'order_id'}, {'name': 'state'}]
+        return [{'present': 0}]
+
+    p.api = SimpleNamespace(query=query,
                             request=lambda *args: visibility,
                             version=lambda name: {"id": "v1", "resources": {"bindings": bindings}})
     p.check_schema = lambda: None

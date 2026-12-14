@@ -198,7 +198,9 @@ export async function handle(request, env, fetcher = fetch) {
 
     const lines = body.items.map(item => `${item.title} × ${item.quantity}`);
     const total = formatTotal(session);
-    const access = body.access_url ? `View your purchased resources: ${body.access_url}`
+    const orderAccessLabel = body.type === 'order_confirmation' && session.invoice_creation?.enabled === true
+      ? 'View your order, invoice and purchased resources' : 'View your purchased resources';
+    const access = body.access_url ? `${orderAccessLabel}: ${body.access_url}`
       : 'Your purchased resources will be available when ready. Please contact the merchant if needed.';
     let text = `Thank you for your order from ${env.MERCHANT_NAME}.\n\nOrder: ${body.order_id}\n\n` +
       lines.join('\n') + total + `\n\n${access}`;

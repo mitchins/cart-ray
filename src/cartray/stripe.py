@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from .canonical import MAX_METADATA_CHUNKS, CanonicalItem, build_item_chunks, parse_projection_items
 from .errors import CatalogueValidationError, CheckoutValidationError
+from .invoice_policy import InvoicePolicy
 from .models import CheckoutRedirect, CheckoutSpec, ResolvedPrice
 
 
@@ -212,6 +213,7 @@ class StripeApiClient:
 @dataclass(frozen=True)
 class StripePriceResolver:
     client: StripeApiClient
+    invoice_policy: InvoicePolicy | None = None
 
     async def resolve(self, lookup_key: str) -> ResolvedPrice:
         payload = await self.client.get("/v1/prices", {"active": "true", "lookup_keys[]": lookup_key, "limit": "2"})
@@ -236,6 +238,11 @@ class StripePriceResolver:
             or len(currency) != 3
         ):
             raise CatalogueValidationError(f"Stripe Price is invalid for lookup key: {lookup_key}")
+        if self.invoice_policy is not None and (
+            price.get("livemode") is not False or (amount > 0 and price.get("tax_behavior") != "inclusive")
+            or currency != self.invoice_policy.currency
+        ):
+            raise CatalogueValidationError("invoice policy requires TEST inclusive Prices in its currency")
         return ResolvedPrice(stripe_price_id=price_id, amount_minor=amount, currency=currency)
 
 
@@ -417,4 +424,6 @@ def _checkout_session_form(spec: CheckoutSpec) -> dict[str, str]:
         form[f"line_items[{index}][quantity]"] = str(quantity)
     if spec.invoice_creation_enabled:
         form["invoice_creation[enabled]"] = "true"
+    if spec.invoice_policy_json is not None:
+        form.update(InvoicePolicy.from_json(spec.invoice_policy_json).stripe_fields(len(spec.line_items)))
     return form

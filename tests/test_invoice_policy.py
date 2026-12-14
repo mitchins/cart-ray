@@ -305,10 +305,12 @@ def test_0011_orders_migrate_off_under_enabled_service(fixture_catalogue, kind, 
     conn.commit()
     if kind != "sqlite-auto-upgrade":
         conn.executescript((MIGRATIONS / "0012_checkout_invoice_policy.sql").read_text())
+        conn.executescript((MIGRATIONS / "0013_checkout_invoice_snapshot.sql").read_text())
     store = D1OrderStore(db) if kind == "d1" else SqliteOrderStore(conn)
     gateway = RecordingGateway()
     service = CheckoutService(fixture_catalogue, store, gateway, invoice_creation_enabled=True)
     assert run(store.load_order(order.order_id)).invoice_creation_enabled is False
+    assert run(store.load_order(order.order_id)).invoice_policy_json is None
     redirect = run(service.checkout(request))
     assert run(service.checkout(request)) == redirect
     if completed:
@@ -321,6 +323,7 @@ def test_0011_orders_migrate_off_under_enabled_service(fixture_catalogue, kind, 
         assert gateway.requests[0].metadata["cr_nonce"] == "legacy-nonce"
         assert gateway.requests[0].idempotency_key == f"cartray-checkout-v1:{order.order_id}"
     assert conn.execute("SELECT invoice_creation_enabled FROM orders").fetchone()[0] == 0
+    assert conn.execute("SELECT invoice_policy_json FROM orders").fetchone()[0] is None
     conn.close()
 
 

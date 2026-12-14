@@ -169,6 +169,10 @@ def graph(
             },
         }
     }
+    if config.get("invoice_policy") is not None:
+        from cartray.invoice_policy import InvoicePolicy
+
+        nodes["source"]["vars"]["CARTRAY_INVOICE_POLICY"] = InvoicePolicy.from_dict(config["invoice_policy"]).to_json()
     if config["reviews_enabled"]:
         from cartray.order_reviews import ReviewSettings
 

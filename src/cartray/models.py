@@ -133,10 +133,16 @@ class CheckoutOrder:
     review_invitation_wording_version: str = REVIEW_INVITATION_WORDING_VERSION
     review_invitation_default_selected: bool = False
     invoice_creation_enabled: bool = False
+    invoice_policy_json: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.invoice_creation_enabled) is not bool:
             raise CheckoutValidationError("invoice_creation_enabled must be a bool")
+        if self.invoice_policy_json is not None:
+            from .invoice_policy import InvoicePolicy
+            InvoicePolicy.from_json(self.invoice_policy_json)
+            if not self.invoice_creation_enabled:
+                raise CheckoutValidationError("invoice policy requires invoice creation")
 
 
 @dataclass(frozen=True)
@@ -149,10 +155,16 @@ class CheckoutSpec:
     metadata: dict[str, str]
     # Internal preparation only; activation requires a separate merchant-policy gate.
     invoice_creation_enabled: bool = False
+    invoice_policy_json: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.invoice_creation_enabled) is not bool:
             raise CheckoutValidationError("invoice_creation_enabled must be a bool")
+        if self.invoice_policy_json is not None:
+            from .invoice_policy import InvoicePolicy
+            InvoicePolicy.from_json(self.invoice_policy_json)
+            if not self.invoice_creation_enabled:
+                raise CheckoutValidationError("invoice policy requires invoice creation")
 
 
 @dataclass(frozen=True)

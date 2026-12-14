@@ -209,6 +209,22 @@ def create_app(
                 raise ValueError("unavailable")
             items = await purchased_resources(request.env.DB, args["token"], merchant, "test")
             if "resource" in args:
+                if args["resource"] == "invoice":
+                    from cartray.invoice_access import InvoiceUnavailable, purchased_invoice
+                    try:
+                        invoice = await asyncio.wait_for(purchased_invoice(
+                            request.env.DB, _stripe_client(request.env), args["token"], merchant, resolve=True
+                        ), timeout=4)
+                    except Exception:
+                        invoice = None
+                    if not invoice or invoice.get("state") != "available":
+                        return Response(
+                            "<!doctype html><html lang='en'><meta charset='utf-8'><title>Invoice unavailable</title>"
+                            "<h1>Invoice not available yet</h1><p>Please use your browser's Back button "
+                            "to return to your order and try again shortly.</p></html>", status=503,
+                            headers={**headers, "Content-Type": "text/html; charset=utf-8"},
+                        )
+                    return Response(status=302, headers={**headers, "Location": invoice["url"]})
                 match = re.fullmatch(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})", args["resource"])
                 if not match:
                     raise ValueError("unavailable")
@@ -276,7 +292,19 @@ def create_app(
                 )
             except Exception:
                 pass
-            return Response({"items": output, **({"reviews": reviews} if reviews else {})}, headers=headers)
+            invoice = None
+            try:
+                from cartray.invoice_access import InvoiceUnavailable, purchased_invoice
+                invoice = await asyncio.wait_for(purchased_invoice(
+                    request.env.DB, _stripe_client(request.env), args['token'], merchant
+                ), timeout=4)
+            except InvoiceUnavailable:
+                invoice = {"state": "unavailable"}
+            except Exception:
+                # Invoice generation/provider outages must not block files or payment receipts.
+                pass
+            return Response({"items": output, **({"reviews": reviews} if reviews else {}),
+                             **({"invoice": invoice} if invoice else {})}, headers=headers)
         except Exception:
             return Response({"error": "order unavailable"}, status=404, headers=headers)
 
@@ -443,12 +471,24 @@ def _stripe_client(env):
 
 
 async def checkout_service_from_environment(env) -> CheckoutService:
+    from cartray.invoice_policy import InvoicePolicy
+    raw_invoice_policy = getattr(env, "CARTRAY_INVOICE_POLICY", None)
+    try:
+        invoice_policy = InvoicePolicy.from_json(raw_invoice_policy) if raw_invoice_policy is not None else None
+    except CheckoutValidationError as error:
+        raise RuntimeError("invoice configuration unavailable") from error
     environment = _test_environment(env)
     _require_locked_catalogue()
     success_url = _https_url(_required_env(env, "CARTRAY_SUCCESS_URL"), "CARTRAY_SUCCESS_URL")
     cancel_url = _https_url(_required_env(env, "CARTRAY_CANCEL_URL"), "CARTRAY_CANCEL_URL")
     client = _stripe_client(env)
     catalogue = await build_runtime_catalogue(COMPILED_CATALOGUE, StripePriceResolver(client))
+
+    async def invoice_preflight(policy, line_items):
+        try:
+            await policy.verify_provider(client, line_items)
+        except CheckoutValidationError as error:
+            raise RuntimeError("invoice provider policy unavailable") from error
     signer = WorkersEd25519Signer(_required_env(env, "CARTRAY_SIGNING_PRIVATE_KEY_PKCS8_B64"))
     gateway = StripeCheckoutGateway(
         client,
@@ -471,6 +511,8 @@ async def checkout_service_from_environment(env) -> CheckoutService:
                             if getattr(env, "CARTRAY_ORDER_ACCESS_MODE", "disabled") == "test" else None),
         merchant_id=getattr(env, "CARTRAY_MERCHANT_ID", None),
         environment=environment,
+        invoice_policy=invoice_policy,
+        invoice_preflight=invoice_preflight if invoice_policy is not None else None,
     )
 
 
