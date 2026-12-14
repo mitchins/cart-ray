@@ -249,7 +249,19 @@ def migrated(tmp_path):
 def test_shared_real_sqlite_migration_chains_resume_without_reapplication(tmp_path):
     installation, cloud = migrated(tmp_path)
     first = installation.migrate()
-    assert first == {"commerce": 11, "subscriber": 2, "reviews": 34, "context": 2}
+    assert first == {"commerce": 13, "subscriber": 2, "reviews": 34, "context": 2}
+    columns = cloud.query(installation.db("commerce"), "PRAGMA table_info(orders)")
+    invoice_column = next(row for row in columns if row["name"] == "invoice_creation_enabled")
+    assert invoice_column["notnull"] == 1
+    assert invoice_column["dflt_value"] == "0"
+    cloud.query(installation.db("commerce"),
+                "INSERT INTO orders (order_id,checkout_request_id,request_fingerprint,manifest_version,"
+                "items_digest,currency,subtotal_minor,created_at) "
+                "VALUES ('legacy','legacy','fp','v1','digest','aud',1100,1)")
+    assert cloud.query(installation.db("commerce"),
+                       "SELECT invoice_creation_enabled FROM orders") == [{"invoice_creation_enabled": 0}]
+    with pytest.raises(cloud.sqlite3.IntegrityError, match="immutable"):
+        cloud.query(installation.db("commerce"), "UPDATE orders SET invoice_creation_enabled=1")
     counts = {
         role: len(cloud.query(installation.db(role), "SELECT * FROM cartray_operator_migrations"))
         for role in operations.DATABASES
@@ -320,7 +332,7 @@ def test_shared_bindings_and_namespace_tampering_fail_closed(tmp_path):
     installation.migrate()
     assert len(cloud.databases) == 1
     assert {installation.db(role) for role in ("commerce", "reviews", "context")} == {"commerce-id"}
-    assert len(cloud.query("commerce-id", "SELECT * FROM cartray_operator_migrations")) == 49
+    assert len(cloud.query("commerce-id", "SELECT * FROM cartray_operator_migrations")) == 51
     cloud.query("commerce-id", "INSERT INTO cartray_operator_migrations VALUES ('unknown',1,'unknown','bad')")
     with pytest.raises(ValueError, match="namespace"):
         installation.migrate()

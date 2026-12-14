@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from urllib.parse import parse_qsl, urlparse, urlunparse
@@ -15,6 +16,7 @@ from .canonical import (
 from .catalogue import Catalogue
 from .errors import CheckoutValidationError
 from .gateway import PaymentGateway
+from .invoice_policy import InvoicePolicy
 from .models import (
     REVIEW_INVITATION_WORDING_VERSION,
     STORE_REVIEW_WORDING_VERSION,
@@ -41,8 +43,21 @@ class CheckoutService:
     browser_access_key: str | None = None
     merchant_id: str | None = None
     environment: str = "test"
+    invoice_creation_enabled: bool = False
+    invoice_policy: InvoicePolicy | None = None
+    invoice_preflight: Callable[[InvoicePolicy, tuple[tuple[str, int], ...]], Awaitable[None]] | None = None
+
+    def __post_init__(self) -> None:
+        self._validate_invoice_policy()
+
+    def _validate_invoice_policy(self) -> None:
+        if type(self.invoice_creation_enabled) is not bool:
+            raise CheckoutValidationError("invoice_creation_enabled must be a bool")
+        if self.invoice_policy is not None and not isinstance(self.invoice_policy, InvoicePolicy):
+            raise CheckoutValidationError("invoice_policy must be an InvoicePolicy")
 
     async def checkout(self, request: CheckoutRequest) -> CheckoutRedirect:
+        self._validate_invoice_policy()
         # The browser may request an opt-in, but cannot enable the merchant's
         # invitation policy. Unknown or absent server configuration is off.
         if not self.review_invitations_enabled and request.review_invitation_opt_in:
@@ -65,6 +80,9 @@ class CheckoutService:
         order = await self.store.find_order_by_request(request.checkout_request_id, fingerprint)
         if order is None:
             order = self._reconstruct_order(request, requested_items, fingerprint)
+            if order.invoice_policy_json is not None and self.invoice_preflight is not None:
+                await self.invoice_preflight(InvoicePolicy.from_json(order.invoice_policy_json),
+                    tuple((item.stripe_price_id, item.quantity) for item in order.items))
         start = await self.store.start_or_load(order, nonce=uuid4().hex)
         if start.redirect is not None:
             if request.browser_challenge is None:
@@ -79,6 +97,8 @@ class CheckoutService:
             line_items=tuple((item.stripe_price_id, item.quantity) for item in order.items),
             success_url=success_url,
             cancel_url=self.cancel_url,
+            invoice_creation_enabled=order.invoice_creation_enabled,
+            invoice_policy_json=order.invoice_policy_json,
             metadata=projection_metadata(
                 order_id=order.order_id,
                 catalogue_version=order.manifest_version,
@@ -135,6 +155,8 @@ class CheckoutService:
                 )
             )
         order_items = tuple(items)
+        subtotal = sum(item.unit_amount_minor * item.quantity for item in order_items)
+        invoice_policy = self.invoice_policy if subtotal > 0 else None
         digest_items = tuple(CanonicalItem(item.product_key, item.quantity) for item in order_items)
         wording_version = request.review_invitation_wording_version
         if wording_version == STORE_REVIEW_WORDING_VERSION and not self.store_review_subject:
@@ -150,7 +172,7 @@ class CheckoutService:
             items=order_items,
             items_digest=items_digest(digest_items),
             currency=currency or "",
-            subtotal_minor=sum(item.unit_amount_minor * item.quantity for item in order_items),
+            subtotal_minor=subtotal,
             review_invitation_opt_in=request.review_invitation_opt_in,
             review_invitation_policy_enabled=self.review_invitations_enabled,
             # Historical clients retain their original promise. General
@@ -161,6 +183,8 @@ class CheckoutService:
             }.get(wording_version),
             review_invitation_default_selected=self.review_invitation_default_selected,
             review_invitation_wording_version=wording_version,
+            invoice_creation_enabled=self.invoice_creation_enabled or invoice_policy is not None,
+            invoice_policy_json=invoice_policy.to_json() if invoice_policy else None,
         )
 
 

@@ -3,14 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import parse_qs
 
 import pytest
 
 from cartray.canonical import CanonicalItem, projection_metadata
-from cartray.errors import CatalogueValidationError
-from cartray.models import CheckoutSpec
+from cartray.errors import CatalogueValidationError, CheckoutValidationError
+from cartray.models import CheckoutRequest, CheckoutSpec
 from cartray.stripe import (
     STRIPE_API_VERSION,
     CheckoutMetadataSealer,
@@ -76,6 +76,107 @@ class ExpectedVerifier:
 
     async def verify(self, payload: bytes, signature: bytes) -> bool:
         return payload == self.expected_payload and signature == bytes(64)
+
+
+def invoice_contract_spec() -> CheckoutSpec:
+    return CheckoutSpec(
+        order_id="cr_order_invoice_contract",
+        idempotency_key="cartray-checkout-v1:cr_order_invoice_contract",
+        line_items=(("price_test_support_hours", 5), ("price_test_template", 2)),
+        success_url="https://store.invalid/success?session_id={CHECKOUT_SESSION_ID}",
+        cancel_url="https://store.invalid/cart?cancelled=1",
+        metadata=projection_metadata(
+            order_id="cr_order_invoice_contract",
+            catalogue_version="sha256:catalogue",
+            items=(CanonicalItem("TEST-SUPPORT-HOURS", 5), CanonicalItem("TEST-TEMPLATE", 2)),
+            nonce="nonce-invoice-contract",
+        ),
+    )
+
+
+def record_invoice_contract(spec: CheckoutSpec) -> RecordingTransport:
+    transport = RecordingTransport([
+        (200, {"id": "cs_test_contract", "url": "https://checkout.stripe.test/contract",
+               "payment_intent": "pi_contract"}),
+        (200, {"id": "cs_test_contract"}),
+        (200, {"id": "pi_contract"}),
+    ])
+    gateway = StripeCheckoutGateway(
+        StripeApiClient("rk_test_fixture", transport),
+        CheckoutMetadataSealer("test", "test-key-1", FixtureSigner()),
+    )
+    asyncio.run(gateway.create_checkout(spec))
+    return transport
+
+
+def test_invoice_creation_off_preserves_legacy_request_bytes():
+    spec = invoice_contract_spec()
+    assert spec.invoice_creation_enabled is False
+    default = record_invoice_contract(spec)
+    explicit_off = record_invoice_contract(replace(spec, invoice_creation_enabled=False))
+
+    # Literal legacy body pins encoding and ordering, not just parsed form values.
+    assert default.requests[0][3] == (
+        "mode=payment&success_url=https%3A%2F%2Fstore.invalid%2Fsuccess"
+        "%3Fsession_id%3D%7BCHECKOUT_SESSION_ID%7D"
+        "&cancel_url=https%3A%2F%2Fstore.invalid%2Fcart%3Fcancelled%3D1"
+        "&allow_promotion_codes=true"
+        "&line_items%5B0%5D%5Bprice%5D=price_test_support_hours"
+        "&line_items%5B0%5D%5Bquantity%5D=5"
+        "&line_items%5B1%5D%5Bprice%5D=price_test_template"
+        "&line_items%5B1%5D%5Bquantity%5D=2"
+    )
+    assert explicit_off.requests == default.requests
+
+
+def test_invoice_creation_on_adds_only_invoice_parameter_and_preserves_sealing():
+    spec = invoice_contract_spec()
+    off = record_invoice_contract(spec)
+    on = record_invoice_contract(replace(spec, invoice_creation_enabled=True))
+    retry = record_invoice_contract(replace(spec, invoice_creation_enabled=True))
+    assert retry.requests == on.requests
+    assert len(on.requests) == len(off.requests) == 3
+    method, path, headers, off_body = off.requests[0]
+    assert (method, path) == ("POST", "/v1/checkout/sessions")
+    assert headers["Idempotency-Key"] == spec.idempotency_key
+    assert on.requests[0] == (
+        method, path, headers, off_body + "&invoice_creation%5Benabled%5D=true",
+    )
+    assert parse_qs(on.requests[0][3]) == {
+        **parse_qs(off_body), "invoice_creation[enabled]": ["true"],
+    }
+    # Both signed metadata writes, their headers and their paths remain byte-identical.
+    assert on.requests[1:] == off.requests[1:]
+    sealed = asyncio.run(CheckoutMetadataSealer("test", "test-key-1", FixtureSigner()).seal(
+        session_id="cs_test_contract", metadata=spec.metadata,
+    ))
+    expected_metadata = {f"metadata[{key}]": [value] for key, value in sealed.items()}
+    assert parse_qs(on.requests[1][3]) == expected_metadata
+    assert parse_qs(on.requests[2][3]) == expected_metadata
+    assert spec.metadata == invoice_contract_spec().metadata
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, -1, 0.0, 1.0, "true", "false", "", [], {}])
+def test_invoice_creation_rejects_non_bool_before_transport(value):
+    transport = RecordingTransport([])
+    gateway = StripeCheckoutGateway(
+        StripeApiClient("rk_test_fixture", transport),
+        CheckoutMetadataSealer("test", "test-key-1", FixtureSigner()),
+    )
+    with pytest.raises(CheckoutValidationError, match="invoice_creation_enabled must be a bool"):
+        asyncio.run(gateway.create_checkout(replace(invoice_contract_spec(), invoice_creation_enabled=value)))
+    assert transport.requests == []
+
+
+@pytest.mark.parametrize("value", [False, True])
+def test_invoice_creation_is_not_public_checkout_input(value):
+    with pytest.raises(CheckoutValidationError, match="unsupported checkout fields"):
+        CheckoutRequest.from_payload({
+            "checkout_request_id": "invoice-contract",
+            "manifest_version": "sha256:" + "a" * 64,
+            "items": [{"product_key": "TEST-TEMPLATE", "quantity": 2}],
+            "invoice_creation_enabled": value,
+        })
 
 
 def test_metadata_sealing_rejects_an_upstream_failure_without_a_checkout_redirect():

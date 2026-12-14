@@ -124,6 +124,24 @@ Loading your order…</section>__CONTACT__</main>
       link.className='cr-button cr-button--secondary';
       link.textContent = 'Review your purchased products'; content.append(link);
     }
+    if (data.invoice) {
+      const section=document.createElement('section');section.className='cr-order-item';
+      const heading=document.createElement('h2');heading.textContent='Invoice';section.append(heading);
+      if(data.invoice.state==='available'){
+        const form=document.createElement('form');form.method='post';form.action=location.pathname;
+        for(const [name,value] of [['token',token],['resource','invoice']]){
+          const input=document.createElement('input');input.type='hidden';input.name=name;input.value=value;
+          form.append(input);}
+        const button=document.createElement('button');button.type='submit';button.textContent='Download invoice';
+        button.className='cr-button cr-button--secondary';button.dataset.crAction='open-invoice';
+        form.append(button);section.append(form);
+      }else{const pending=document.createElement('p');
+        pending.textContent=data.invoice.state==='pending'
+          ?'Your invoice is being prepared. Refresh this page shortly.'
+          :'Your invoice is temporarily unavailable. Refresh this page or contact the store.';
+        section.append(pending);}
+      content.append(section);
+    }
     if(!data.items.length){const empty=document.createElement('p');
       empty.textContent='No purchased resources are currently listed.';content.append(empty);}
     for (const [itemIndex, item] of data.items.entries()) {

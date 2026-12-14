@@ -119,9 +119,19 @@ def validate_config(config):
         "post_purchase_config_sha256",
         "post_purchase_email_provider",
         "fulfilment",
+        "invoice_policy",
     }
     if not isinstance(config, dict) or set(config) - required - optional or required - set(config):
         raise ValueError("installation config has missing or unknown fields")
+    config = dict(config)
+    if config.get("invoice_policy") is not None:
+        from cartray.errors import CheckoutValidationError
+        from cartray.invoice_policy import InvoicePolicy
+
+        try:
+            config["invoice_policy"] = InvoicePolicy.from_dict(config["invoice_policy"]).to_dict()
+        except CheckoutValidationError as error:
+            raise ValueError(str(error)) from error
     for field in ("storefront_origin", "webhook_url"):
         if field not in config:
             continue
@@ -259,6 +269,7 @@ def validate_config(config):
     elif "post_purchase_config_sha256" in config or "post_purchase_email_provider" in config:
         raise ValueError("post-purchase fingerprint requires a protected action file")
     return {
+        "invoice_policy": None,
         "reviews_enabled": True,
         "review_invitation_default_checked": "store_review_subject" not in config,
         "merchant_name": "Squirrel’s Acorn Store",
@@ -977,9 +988,13 @@ class Installation(PostPurchaseOperator):
     def catalogue_config(self):
         return {key: self.state['config'][key] for key in
                 ('merchant_inputs', 'merchant_inputs_sha256', 'preflight_lock', 'subject_map', 'subject_details',
-                 'store_review_subject', 'review_invitation_default_checked') if key in self.state['config']}
+                 'store_review_subject', 'review_invitation_default_checked', 'invoice_policy')
+                if key in self.state['config'] and (key != 'invoice_policy' or self.state['config'][key] is not None)}
 
     def use_catalogue_config(self, values):
+        if 'invoice_policy' not in values:
+            self.state['config'].pop('invoice_policy', None)
+            self.config['invoice_policy'] = None
         if 'store_review_subject' not in values:
             self.state['config'].pop('store_review_subject', None)
             self.config.pop('store_review_subject', None)
@@ -1040,10 +1055,11 @@ class Installation(PostPurchaseOperator):
             raise ValueError('finish deployment and pause before reconfiguring the catalogue')
         fields = {'merchant_inputs', 'preflight_lock', 'subject_map', 'subject_details'}
         if (not isinstance(values, dict) or not fields <= values.keys()
-                or values.keys() - fields - {'store_review_subject', 'review_invitation_default_checked'}):
+                or values.keys() - fields - {'store_review_subject', 'review_invitation_default_checked',
+                                            'invoice_policy'}):
             raise ValueError('catalogue configuration requires merchant_inputs, preflight_lock, '
                              'subject_map, subject_details and optional store_review_subject/'
-                             'review_invitation_default_checked')
+                             'review_invitation_default_checked/invoice_policy')
         if (values.get('store_review_subject') is not None
                 and self.config.get('store_review_subject') is None
                 and 'review_invitation_default_checked' not in values):
@@ -1079,6 +1095,8 @@ class Installation(PostPurchaseOperator):
                 '--output', str(Path(temporary) / 'catalogue.py'),
             ])
         replacement = {**values, 'review_invitation_default_checked': candidate['review_invitation_default_checked'],
+                       **({'invoice_policy': candidate['invoice_policy']}
+                          if candidate['invoice_policy'] is not None else {}),
                        **({'store_review_subject': candidate['store_review_subject']}
                                     if 'store_review_subject' in candidate else {}),
                        'merchant_inputs': str(destination.relative_to(self.directory)),
@@ -1148,7 +1166,9 @@ class Installation(PostPurchaseOperator):
 
     def merchant_config_hash(self):
         if "merchant_inputs" not in self.config:
-            return None
+            policy = self.config.get("invoice_policy")
+            return (digest(json.dumps({'invoice_policy': policy}, sort_keys=True, separators=(',', ':')).encode())
+                    if policy is not None else None)
         fields = ("store_key", "subject_map", "subject_details", "merchant_name", "theme", "reviews_enabled",
                   "review_invitation_default_checked")
         identity = {key: self.config[key] for key in fields}
@@ -1159,6 +1179,8 @@ class Installation(PostPurchaseOperator):
                          if key in self.config})
         if "post_purchase_email_provider" in self.config:
             identity["post_purchase_email_provider"] = self.config["post_purchase_email_provider"]
+        if self.config.get("invoice_policy") is not None:
+            identity["invoice_policy"] = self.config["invoice_policy"]
         encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         return digest(encoded.encode())
 
@@ -1296,6 +1318,8 @@ class Installation(PostPurchaseOperator):
             "release_id": release_id,
             "resource_config_encoding": "bounded-secrets-v1",
             "store_review_contract": 1,
+            "checkout_invoice_policy_version": 1,
+            "invoice_policy": self.config.get("invoice_policy"),
             **({"store_review_subject": self.config["store_review_subject"]}
                if "store_review_subject" in self.config else {}),
             "resource_config_sha256": resource_hash,
@@ -1961,6 +1985,46 @@ class Installation(PostPurchaseOperator):
                              "release retaining the same store subject; use a compatible release or forward fix; "
                              "databases and issued capabilities are not rewound")
 
+    def check_invoice_policy_rollback(self, release):
+        """Retain pending invoice intent and purchased full-snapshot invoice access."""
+        database = self.db("commerce")
+        orders = self.api.query(database, "SELECT name FROM pragma_table_info('orders')")
+        sessions = self.api.query(database, "SELECT name FROM pragma_table_info('checkout_sessions')")
+        order_columns = {row['name'] for row in orders}
+        session_columns = {row['name'] for row in sessions}
+        if 'order_id' not in order_columns or not {'order_id', 'state'} <= session_columns:
+            raise ValueError('cannot verify invoice rollback compatibility; inspect the commerce schema')
+        # A positively inspected pre-0012 schema cannot contain invoice-enabled orders.
+        if 'invoice_creation_enabled' not in order_columns:
+            if 'invoice_policy_json' in order_columns:
+                raise ValueError('cannot verify invoice rollback compatibility; inconsistent commerce schema')
+            return
+        snapshot_check = (" OR EXISTS(SELECT 1 FROM orders WHERE invoice_policy_json IS NOT NULL)"
+                          if 'invoice_policy_json' in order_columns else '')
+        rows = self.api.query(database,
+            "SELECT EXISTS(SELECT 1 FROM orders o JOIN checkout_sessions c ON c.order_id=o.order_id "
+            "WHERE o.invoice_creation_enabled=1 AND c.state IN ('creating','session_created','sealed'))"
+            + snapshot_check + " AS present")
+        if len(rows) != 1 or rows[0].get('present') not in (0, 1):
+            raise ValueError('cannot verify pending invoice checkouts; inspect the commerce database')
+        capability = release.get('checkout_invoice_policy_version')
+        deployment = self.state.get('deployment', {})
+        policies = [self.config.get('invoice_policy'),
+                    (deployment.get('catalogue_config') or {}).get('invoice_policy')]
+        source_version = deployment.get('versions', {}).get('source')
+        if source_version:
+            policies.extend((previous.get('catalogue_config') or previous).get('invoice_policy')
+                            for previous in self.state['releases']
+                            if previous.get('versions', {}).get('source') == source_version)
+        # Pausing email does not stop checkout: retain support while a policy can
+        # still create new pending orders after the database read.
+        if (rows[0]['present'] or any(policy is not None for policy in policies)) and (
+                type(capability) is not int or capability != 1):
+            raise ValueError('pending invoice-enabled checkout creation or purchased invoice snapshots '
+                             'require an invoice-policy-capable release; '
+                             'configured/deployed policies also require support; '
+                             'use a compatible release or forward fix')
+
     def rollback(self, index):
         if self.state.get("post_purchase_provider_migration"):
             raise ValueError("finish credential reconfiguration and OFF deployment before rollback")
@@ -1969,6 +2033,7 @@ class Installation(PostPurchaseOperator):
         if not self.state["releases"] or not -len(self.state["releases"]) <= index < len(self.state["releases"]):
             raise ValueError("requested compatible release is not in this installation inventory")
         release = self.state["releases"][index]
+        self.check_invoice_policy_rollback(release)
         self.check_store_review_rollback(release)
         self.pin_suppression()
         self.check_resource_config_compatibility(release)
@@ -1984,6 +2049,12 @@ class Installation(PostPurchaseOperator):
                     or release.get('merchant_config_sha256') != self.merchant_config_hash()
                     or release.get('merchant_lock_sha256') != digest(Path(self.config['preflight_lock']).read_bytes())):
                 raise ValueError('rollback catalogue snapshot is unavailable or incompatible; retain current inputs')
+        else:
+            if 'invoice_policy' not in release and release.get('merchant_config_sha256') is not None:
+                raise ValueError('rollback invoice policy snapshot is unavailable; use a recorded compatible release')
+            policy = validate_config({**self.config, 'invoice_policy': release.get('invoice_policy')})['invoice_policy']
+            self.config['invoice_policy'] = policy
+            self.state['config']['invoice_policy'] = policy
         if "merchant_inputs" in self.config:
             self.check_archived_catalogue(release)
         versions = release["versions"]

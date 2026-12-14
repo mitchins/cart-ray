@@ -181,6 +181,7 @@ def deployed(tmp_path, monkeypatch, request):
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript("CREATE TABLE orders(order_id TEXT PRIMARY KEY); "
+                     "CREATE TABLE checkout_sessions(order_id TEXT PRIMARY KEY, state TEXT);"
                      "CREATE TABLE outbox(id INTEGER PRIMARY KEY, order_id TEXT, event_type TEXT);"
                      "CREATE TABLE cartray_operator_migrations(namespace TEXT, position INT, path TEXT, checksum TEXT);"
                      "INSERT INTO cartray_operator_migrations VALUES ('commerce', 1, 'fixture', 'hash');")

@@ -20,7 +20,8 @@ function provider(options={}) {
     if (url.endsWith('/v1/account')) return Response.json({id:options.account || 'acct_test'});
     if (url.includes('/v1/checkout/sessions/')) return Response.json({id:options.session || 'cs_test_123',livemode:!!options.live,
       mode:'payment',status:'complete',payment_status:options.payment || 'paid',amount_total:options.amount ?? 12500,currency:options.currency || 'aud',
-      metadata:{cr_order_id:options.order || 'order-one'},customer_details:{email:options.email || 'recipient@example.test'}});
+      metadata:{cr_order_id:options.order || 'order-one'},customer_details:{email:options.email || 'recipient@example.test'},
+      ...(options.invoice !== undefined ? {invoice_creation:{enabled:options.invoice}} : {})});
     if (options.failSend) throw new Error('provider timeout');
     if (url.includes('api.cloudflare.com')) return Response.json(options.receipt);
     return Response.json({data:{succeeded:1,failed:0,email_id:'receipt-one'}});
@@ -44,6 +45,25 @@ test('unavailable order access does not prevent the receipt', async () => {
   assert.equal(result.status,200);
   assert.match(JSON.parse(p.calls.at(-1).init.body).text_body,/available when ready/);
   assert.equal(p.calls.filter(c=>c.url.includes('/email/send')).length,1);
+});
+
+test('invoice-enabled payment uses the same single receipt and purchaser order link', async () => {
+  const p=provider({invoice:true});
+  assert.equal((await handle(request(),env,p.fetch)).status,200);
+  const message=JSON.parse(p.calls.at(-1).init.body);
+  assert.ok(message.text_body.includes(`View your order, invoice and purchased resources: ${body.access_url}`));
+  assert.equal(p.calls.filter(c=>c.url.includes('/email/send')).length,1);
+});
+
+test('invoice hint requires the authoritative boolean, not customer input or a truthy string', async () => {
+  for(const invoice of [undefined,false,'true',1]){
+    const p=provider({invoice});
+    assert.equal((await handle(request({...body,invoice_creation:{enabled:true}}),env,p.fetch)).status,200);
+    const message=JSON.parse(p.calls.at(-1).init.body);
+    assert.ok(message.text_body.includes(`View your purchased resources: ${body.access_url}`));
+    assert.ok(!message.text_body.includes('invoice and purchased resources'));
+    assert.equal(p.calls.filter(c=>c.url.includes('/email/send')).length,1);
+  }
 });
 
 test('merchant sender and authoritative Stripe recipient work outside the sandbox restriction', async () => {

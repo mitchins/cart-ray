@@ -68,7 +68,10 @@ CREATE TABLE IF NOT EXISTS orders (
   items_digest TEXT NOT NULL,
   currency TEXT NOT NULL,
   subtotal_minor INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  invoice_creation_enabled INTEGER NOT NULL DEFAULT 0 CHECK(invoice_creation_enabled IN (0,1)),
+  invoice_policy_json TEXT CHECK(invoice_policy_json IS NULL OR
+    (invoice_creation_enabled=1 AND json_valid(invoice_policy_json)))
 );
 
 CREATE TABLE IF NOT EXISTS order_items (
@@ -275,6 +278,38 @@ class SqliteOrderStore:
         self.connection.row_factory = sqlite3.Row
         self.lease_seconds = lease_seconds
         self.connection.executescript(SCHEMA)
+        order_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")}
+        if "invoice_creation_enabled" not in order_columns:
+            try:
+                self.connection.execute(
+                    "ALTER TABLE orders ADD COLUMN invoice_creation_enabled "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK(invoice_creation_enabled IN (0,1))"
+                )
+            except sqlite3.OperationalError:
+                current = self.connection.execute("PRAGMA table_info(orders)")
+                if "invoice_creation_enabled" not in {row["name"] for row in current}:
+                    raise
+        if "invoice_policy_json" not in {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")
+        }:
+            try:
+                self.connection.execute(
+                    "ALTER TABLE orders ADD COLUMN invoice_policy_json TEXT "
+                    "CHECK(invoice_policy_json IS NULL OR "
+                    "(invoice_creation_enabled=1 AND json_valid(invoice_policy_json)))"
+                )
+            except sqlite3.OperationalError:
+                current = self.connection.execute("PRAGMA table_info(orders)")
+                if "invoice_policy_json" not in {row["name"] for row in current}:
+                    raise
+        self.connection.executescript("""
+            CREATE TRIGGER IF NOT EXISTS orders_invoice_policy_immutable
+            BEFORE UPDATE OF invoice_creation_enabled ON orders
+            WHEN NEW.invoice_creation_enabled != OLD.invoice_creation_enabled
+            BEGIN
+              SELECT RAISE(ABORT, 'invoice policy is immutable');
+            END;
+        """)
         columns = {row["name"] for row in self.connection.execute(
             "PRAGMA table_info(review_invitation_checkout_grants)"
         )}
@@ -339,8 +374,8 @@ class SqliteOrderStore:
             self.connection.execute(
                 """INSERT INTO orders
                    (order_id, checkout_request_id, request_fingerprint, manifest_version, items_digest,
-                    currency, subtotal_minor, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     order.order_id,
                     order.checkout_request_id,
@@ -350,6 +385,8 @@ class SqliteOrderStore:
                     order.currency,
                     order.subtotal_minor,
                     now,
+                    int(order.invoice_creation_enabled),
+                    order.invoice_policy_json,
                 ),
             )
             self.connection.executemany(
@@ -446,7 +483,7 @@ class SqliteOrderStore:
         return await self.load_order(row["order_id"])
 
     async def load_order(self, order_id: str) -> CheckoutOrder:
-        order = self.order_row(order_id)
+        order = dict(self.order_row(order_id))
         items = tuple(
             OrderItem(
                 product_key=row["product_key"],
@@ -466,6 +503,8 @@ class SqliteOrderStore:
             items_digest=order["items_digest"],
             currency=order["currency"],
             subtotal_minor=order["subtotal_minor"],
+            invoice_creation_enabled=bool(order["invoice_creation_enabled"]),
+            invoice_policy_json=order["invoice_policy_json"],
         )
 
     def order_items(self, order_id: str) -> list[sqlite3.Row]:
@@ -963,7 +1002,8 @@ class D1OrderStore:
         statements = [
             self.database.prepare(
                 "INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
-                "items_digest, currency, subtotal_minor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                "items_digest, currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ).bind(
                 order.order_id,
                 order.checkout_request_id,
@@ -973,6 +1013,8 @@ class D1OrderStore:
                 order.currency,
                 order.subtotal_minor,
                 now,
+                int(order.invoice_creation_enabled),
+                order.invoice_policy_json,
             )
         ]
         statements.extend(
@@ -1674,6 +1716,8 @@ class D1OrderStore:
             items_digest=order["items_digest"],
             currency=order["currency"],
             subtotal_minor=order["subtotal_minor"],
+            invoice_creation_enabled=bool(order["invoice_creation_enabled"]),
+            invoice_policy_json=order["invoice_policy_json"],
         )
 
     async def _checkout_start(self, request_id: str, fingerprint: str) -> CheckoutStart | None:

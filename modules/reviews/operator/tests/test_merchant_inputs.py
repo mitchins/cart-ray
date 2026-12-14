@@ -537,7 +537,9 @@ def test_same_source_rebuild_retains_both_catalogues_and_rollback_storefront(tmp
                                  {**second, 'versions': {'source': 'v2'}, 'sending': False}]
     published = []
     install.api = SimpleNamespace(publish=lambda name, version: published.append(version),
-                                  query=lambda database, sql, params=(): [{"present": 0}])
+                                  query=lambda database, sql, params=(): (
+                                      [{'name': 'order_id'}, {'name': 'state'}] if 'pragma_table_info' in sql
+                                      else [{"present": 0}]))
     monkeypatch.setattr(install, 'verifier', lambda mode: {'revision': 0})
     storefront = []
     monkeypatch.setattr(install, 'deploy_storefront', lambda release: storefront.append(
