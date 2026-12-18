@@ -10,6 +10,7 @@ const volatileStores = new WeakMap();
 const noStorageAttempts = new Map();
 const persistedAttempts = new WeakSet();
 const uncertainStorageAttempts = new WeakSet();
+const recoveryWaits = new WeakMap();
 
 function attemptsFor(storage) {
   if (!storage) return noStorageAttempts;
@@ -129,7 +130,7 @@ function readBrowserAttempt(configuration, storage) {
       if (saved.checkout) attempt.checkout = { ...attempt.checkout, ...saved.checkout,
         ...(attempt.checkout?.proof ? { proof: attempt.checkout.proof } : {}) };
       const localRecovery = savedRecovery(attempt.recovery);
-      const durableRecovery = savedRecovery(saved.recovery);
+      const durableRecovery = savedRecovery(saved.recovery, attempt);
       if (attempt.recovery !== undefined || saved.recovery !== undefined) {
         attempt.recovery = (localRecovery.retryAt ?? 0) > Date.now() && (localRecovery.retryAt ?? 0) > (durableRecovery.retryAt ?? 0)
           ? localRecovery : (durableRecovery.retryAt ?? 0) > Date.now() ? durableRecovery
@@ -142,6 +143,7 @@ function readBrowserAttempt(configuration, storage) {
         throw error;
       }
       attempt = saved;
+      if (attempt.recovery !== undefined) attempt.recovery = savedRecovery(attempt.recovery, attempt);
     }
     persistedAttempts.add(attempt);
   } else if (attempt && persistedAttempts.has(attempt) && !uncertainStorageAttempts.has(attempt)) {
@@ -396,15 +398,26 @@ function validRecoveryFields(body) {
   return true;
 }
 
-function savedRecovery(body) {
+function savedRecovery(body, attempt) {
   if (!validRecoveryFields(body) || (body.retryable
     ? !Number.isSafeInteger(body.retry_after_seconds) || !Number.isSafeInteger(body.retryAt) || body.retryAt < 0 ||
-      body.retryAt > Date.now() + MAX_CHECKOUT_RETRY_SECONDS * 1000
-    : body.retryAt !== undefined)) return conservativeRecovery();
-  // Allow bounded clock step-back without letting corrupt guidance lock Resume indefinitely.
-  // Stored recovery is advisory UI guidance, never evidence permitting a new attempt.
+      body.retryAt > 8640000000000000
+    : body.retryAt !== undefined)) {
+    if (attempt) recoveryWaits.delete(attempt);
+    return conservativeRecovery();
+  }
+  let retryAt;
+  if (body.retryable) {
+    const signature = JSON.stringify([body.code, body.attempt_state, body.retry_after_seconds, body.retryAt]);
+    const remembered = attempt && recoveryWaits.get(attempt);
+    // Clamp once per raw record, not once per read: a clock rollback must neither
+    // discard the cooldown nor turn repeated storage reads into a sliding wait.
+    retryAt = Math.min(remembered?.signature === signature ? remembered.retryAt : body.retryAt,
+      Date.now() + body.retry_after_seconds * 1000);
+    if (attempt) recoveryWaits.set(attempt, { signature, retryAt });
+  } else if (attempt) recoveryWaits.delete(attempt);
   return { code: body.code, attempt_state: body.attempt_state, preserve_attempt: true, retryable: body.retryable,
-    ...(body.retryable ? { retry_after_seconds: body.retry_after_seconds, retryAt: body.retryAt } : {}) };
+    ...(body.retryable ? { retry_after_seconds: body.retry_after_seconds, retryAt } : {}) };
 }
 
 function checkoutErrorRecovery(body) {
@@ -531,6 +544,7 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
         throw error;
       }
       try { checkout = await startCheckout(configuration, attempt.payload, fetchImpl); } catch (error) {
+        recoveryWaits.delete(attempt);
         attempt.recovery = error.recovery ?? conservativeRecovery();
         error.recovery = attempt.recovery;
         if (durable || attempt.verifier) saveBrowserAttempt(storage, key, attempt, true);

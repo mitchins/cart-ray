@@ -22,6 +22,56 @@ function options(storage, overrides={}) {
 }
 function response(value=result) { return {ok:true,status:201, json:async()=>value}; }
 
+test('maximum server retry survives a one-second clock rollback and reload without an early POST',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:10000});
+  const storage=storageFixture();let posts=0;
+  const fetchImpl=async()=>{posts++;return {ok:false,status:503,json:async()=>({
+    code:'checkout_busy',attempt_state:'prepared',preserve_attempt:true,retryable:true,retry_after_seconds:300,
+  })};};
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  const originalBytes=storage.getItem(attemptKey),original=JSON.parse(originalBytes).payload;
+  t.mock.timers.setTime(9000);
+  const fresh=await import(`../storefront/app.js?maximum-retry-rollback=${crypto.randomUUID()}`);
+  await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,1);
+  assert.equal(storage.getItem(attemptKey),originalBytes);
+  const deadline=fresh.loadBrowserAttempt(configuration,storage).recovery.retryAt;
+  assert.ok(deadline>Date.now());assert.ok(deadline<=Date.now()+300000);
+  t.mock.timers.tick(1000);
+  assert.equal(fresh.loadBrowserAttempt(configuration,storage).recovery.retryAt,deadline);
+  t.mock.timers.setTime(deadline-1);
+  await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,1);
+  t.mock.timers.setTime(deadline);
+  await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,2);
+  assert.deepEqual(JSON.parse(storage.getItem(attemptKey)).payload,original);
+});
+
+test('clock rollback after a cached read only shortens the remembered deadline, never slides it',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:10000});
+  const storage=storageFixture();let posts=0;
+  const fetchImpl=async()=>{posts++;return {ok:false,status:503,json:async()=>({
+    code:'checkout_busy',attempt_state:'prepared',preserve_attempt:true,retryable:true,retry_after_seconds:2,
+  })};};
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(loadBrowserAttempt(configuration,storage).recovery.retryAt,12000);
+  const originalBytes=storage.getItem(attemptKey);
+  t.mock.timers.setTime(1000);
+  assert.equal(loadBrowserAttempt(configuration,storage).recovery.retryAt,3000);
+  t.mock.timers.tick(500);
+  assert.equal(loadBrowserAttempt(configuration,storage).recovery.retryAt,3000);
+  assert.equal(storage.getItem(attemptKey),originalBytes);
+  t.mock.timers.setTime(2999);
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,1);
+  t.mock.timers.setTime(3000);
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,2);
+  assert.equal(loadBrowserAttempt(configuration,storage).recovery.retryAt,5000);
+  assert.deepEqual(JSON.parse(storage.getItem(attemptKey)).payload,JSON.parse(originalBytes).payload);
+});
+
 test('expired local busy guidance yields to another tab saved authorization block',async t=>{
   t.mock.timers.enable({apis:['Date'],now:10000});
   const storage=storageFixture();
@@ -35,7 +85,7 @@ test('expired local busy guidance yields to another tab saved authorization bloc
   assert.equal(loadBrowserAttempt(configuration,storage).recovery.code,'checkout_authorization_blocked');
 });
 
-for(const freshModule of [false,true])test(`year-future saved cooldown is conservative guidance and recovers the same HTTP request ${freshModule?'after reload':'from cache'}`,async t=>{
+for(const freshModule of [false,true])test(`year-future saved cooldown has a stable bounded wait and recovers the same HTTP request ${freshModule?'after reload':'from cache'}`,async t=>{
   t.mock.timers.enable({apis:['Date'],now:10000});
   const storage=storageFixture();
   await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>({ok:false,status:503,json:async()=>({})})})));
@@ -45,15 +95,23 @@ for(const freshModule of [false,true])test(`year-future saved cooldown is conser
   storage.setItem(attemptKey,JSON.stringify(saved));
   const client=freshModule?await import(`../storefront/app.js?year-future=${crypto.randomUUID()}`)
     :{loadBrowserAttempt,createCheckoutAndStorePending};
+  const originalBytes=storage.getItem(attemptKey);
   const loaded=client.loadBrowserAttempt(configuration,storage);
-  assert.equal(loaded.recovery.code,'checkout_outcome_unresolved');
-  assert.equal(loaded.recovery.retryAt,undefined);assert.deepEqual(loaded.payload,originalPayload);
+  assert.equal(loaded.recovery.code,'checkout_busy');
+  assert.equal(loaded.recovery.retryAt,12000);assert.deepEqual(loaded.payload,originalPayload);
   assert.ok(storage.getItem(attemptKey));
   let posts=0;
-  await client.createCheckoutAndStorePending(options(storage,{fetchImpl:async(url,request)=>{
+  const fetchImpl=async(url,request)=>{
     posts++;assert.equal(url,`${configuration.apiBaseUrl}/checkout`);assert.equal(request.method,'POST');
     assert.deepEqual(JSON.parse(request.body),originalPayload);return response();
-  }}));
+  };
+  t.mock.timers.tick(1000);
+  assert.equal(client.loadBrowserAttempt(configuration,storage).recovery.retryAt,12000);
+  await assert.rejects(client.createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,0);
+  assert.equal(storage.getItem(attemptKey),originalBytes);
+  t.mock.timers.tick(1000);
+  await client.createCheckoutAndStorePending(options(storage,{fetchImpl}));
   assert.equal(posts,1);assert.equal(JSON.parse(storage.getItem(attemptKey)).payload.checkout_request_id,originalPayload.checkout_request_id);
 });
 
@@ -69,9 +127,12 @@ test('clock step-back retains the saved retry wait and frozen request without an
   const fresh=await import(`../storefront/app.js?clock-step-back=${crypto.randomUUID()}`);
   await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
   assert.equal(posts,1);
-  assert.equal(fresh.loadBrowserAttempt(configuration,storage).recovery.retryAt,12000);
+  assert.equal(fresh.loadBrowserAttempt(configuration,storage).recovery.retryAt,3000);
   assert.deepEqual(JSON.parse(storage.getItem(attemptKey)).payload,original);
-  t.mock.timers.setTime(12000);
+  t.mock.timers.setTime(2999);
+  await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,1);
+  t.mock.timers.setTime(3000);
   await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
   assert.equal(posts,2);
 });

@@ -22,7 +22,7 @@ blocks without reporting fresh merchant policy failures as buyer input errors.
 An empty saleable catalogue no longer blocks a confirmed GEL return.
 
 The corrected local suite passes 1,361 Python tests (one existing optional skip)
-and 271 Node tests. All 15 original independent synthetic probes cease reproducing
+and 273 Node tests. All 15 original independent synthetic probes cease reproducing
 their findings. These fixes still require final review and exact-revision CI;
 neither previous review approval nor previous CI qualifies a changed revision.
 The follow-up review also reproduced a subtotal-equality regression for
@@ -41,8 +41,13 @@ failures preserve an earlier existing future scheduled deadline instead of
 postponing it; due/new-row and ordinary scheduled failures keep normal retry rules.
 Verifier prerequisites cover fresh preparation, prepared submission and known
 session resume before provider reads/writes; already-issued replay remains intact.
-Saved UI retry guidance has a bounded 300-second future horizon. Corrupt larger
-deadlines retain the attempt under conservative guidance rather than locking it.
+Valid saved UI retry guidance is clamped to its advertised delay (at most 300
+seconds), not discarded when a clock rollback crosses that boundary. The effective
+deadline is remembered per loaded attempt and original guidance record; repeated
+reads cannot extend it, later clock rollback can only shorten it, and genuinely new
+HTTP guidance replaces it. A fresh module may establish another bounded wait.
+This is not a global elapsed-time guarantee across reloads. Invalid fields retain
+conservative guidance. Reading guidance writes no storage or purchase authority.
 Fresh provider-policy rejection reports blocked/unresolved guidance, not a false
 known submission, while retaining the same browser request across potential races.
 These additional changes require fresh exact-revision review and CI.
