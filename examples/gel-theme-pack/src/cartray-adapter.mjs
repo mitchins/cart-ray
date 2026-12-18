@@ -13,7 +13,7 @@ export async function createAdapter(config) {
   if (!source) throw new Error('CartRay storefront configuration is missing.');
   const catalogue=await loadCatalogue(source);
   const currencies=new Set(catalogue.products.map(product=>product.currency));
-  if(currencies.size!==1)throw new Error('The catalogue must use one checkout currency.');
+  if(currencies.size>1)throw new Error('The catalogue must use one checkout currency.');
   let storage=browserStorage();
   const restored=loadPersistedCart(storage,catalogue);
   const cart=restored.cart; let revision=restored.revision;
@@ -102,7 +102,7 @@ export async function createAdapter(config) {
   if(!attempt && !attemptReadUnknown && params.get('checkout')!=='complete')reconcileEditableCart();
   let returnResult=null;
   const adapter={
-    preview:false, products, currency:[...currencies][0], state:{permission:attempt ? attempt.permission : source.reviewInvitationDefaultChecked===true},
+    preview:false, products, currency:[...currencies][0] || config.gel?.identity?.currency, state:{permission:attempt ? attempt.permission : source.reviewInvitationDefaultChecked===true},
     permissionEnabled:source.reviewInvitationsEnabled===true,
     permissionWording:source.reviewInvitationWording,
     checkoutEnabled:source.checkoutEnabled===true,

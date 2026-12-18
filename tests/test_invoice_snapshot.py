@@ -456,7 +456,7 @@ def test_factory_defers_provider_preflight_until_new_order(
         assert resolver.client is gateway.client
         assert resolver.invoice_policy is None
         assert transport.requests == []
-        store_factory.assert_not_called()
+        store_factory.assert_called_once()
         return fixture_catalogue
 
     monkeypatch.setattr(worker, "build_runtime_catalogue", build)
@@ -468,6 +468,7 @@ def test_factory_defers_provider_preflight_until_new_order(
     assert transport.requests == []
     assert backend.conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
     assert callable(service.invoice_preflight)
+    assert service.catalogue is None
     service = replace(service, gateway=RecordingGateway())
     request = request_for(fixture_catalogue)
     run(service.checkout(request))
@@ -521,7 +522,9 @@ def test_worker_invoice_failures_are_unavailable_not_public_validation_errors(
     monkeypatch.setattr(worker, "D1OrderStore", lambda db: backend.store)
     env = factory_environment(CARTRAY_INVOICE_POLICY="{bad" if failure == "configuration" else policy().to_json())
     before = backend.conn.total_changes
-    with pytest.raises(RuntimeError, match=f"^invoice {failure if failure == 'configuration' else 'provider policy'}"
+    from cartray.errors import CheckoutProviderPolicyRejected
+    expected_error = RuntimeError if failure == "configuration" else CheckoutProviderPolicyRejected
+    with pytest.raises(expected_error, match=f"^invoice {failure if failure == 'configuration' else 'provider policy'}"
                        " unavailable$") as caught:
         service = run(worker.checkout_service_from_environment(env))
         run(service.checkout(request_for(fixture_catalogue)))

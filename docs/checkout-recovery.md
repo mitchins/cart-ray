@@ -4,6 +4,22 @@
 
 ### 18 December publication qualification
 
+Final actual-diff Astra review of the initial published candidate reproduced
+three blockers despite its green local suite: eager Worker price resolution on
+known-session recovery, contradicting final provider snapshots, and stale
+pre-await lease timestamps. Corrections defer catalogue loading to creation,
+validate immutable provider facts and monotonic terminal observations on each
+read, and refresh ownership fences before mutation and dispatch. A committed
+unknown submission boundary stays unknown even when dispatch is prevented.
+Typed invoice-policy rejection preserves non-retryable prepared authorization
+blocks without reporting fresh merchant policy failures as buyer input errors.
+An empty saleable catalogue no longer blocks a confirmed GEL return.
+
+The corrected local suite passes 1,336 Python tests (one existing optional skip)
+and 262 Node tests. All 15 original independent synthetic probes cease reproducing
+their findings. These fixes still require final review and exact-revision CI;
+neither previous review approval nor previous CI qualifies a changed revision.
+
 The staged local candidate was copied into an isolated publication worktree;
 the original working copy remains untouched. Fresh local verification passed
 1,304 Python tests (one existing optional skip), 260 Node tests in preview mode,

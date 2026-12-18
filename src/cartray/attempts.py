@@ -69,8 +69,12 @@ class PreparedAttempt:
 
 
 class AttemptLedger:
-    def __init__(self, store):
+    def __init__(self, store, *, clock=None):
         self.store = store
+        self.clock = clock
+
+    def _fence_time(self, now):
+        return max(now, int(self.clock())) if self.clock is not None else now
 
     async def _read(self, sql, *args):
         if hasattr(self.store, "connection"):
@@ -109,6 +113,7 @@ class AttemptLedger:
 
     async def _owned_reload(self, row, *, token, generation, phase, now):
         current = await self._persisted(row)
+        now = self._fence_time(now)
         if (current["owner_token"] != token or current["owner_generation"] != generation
                 or current["phase"] != phase or current["lease_until"] is None or current["lease_until"] <= now):
             raise CheckoutInProgress("attempt ownership changed during reload")
@@ -116,6 +121,7 @@ class AttemptLedger:
 
     async def release(self, row, *, now):
         await self._persisted(row)
+        now = self._fence_time(now)
         changed = await self._write(
             """UPDATE checkout_creation_attempts SET owner_token=NULL,lease_until=NULL,updated_at=?
                WHERE attempt_id=? AND owner_token=? AND owner_generation=? AND lease_until>?""",
@@ -126,6 +132,7 @@ class AttemptLedger:
 
     async def issue(self, row, url, *, now):
         await self._persisted(row)
+        now = self._fence_time(now)
         changed = await self._write(
             """UPDATE checkout_creation_attempts SET phase='issued',session_url=?,updated_at=?
                WHERE attempt_id=? AND phase='sealed' AND owner_token=?
@@ -164,6 +171,7 @@ class AttemptLedger:
             raise ValueError("attempt lease must be positive")
         token = uuid4().hex
         await self._persisted(row)
+        now = self._fence_time(now)
         changed = await self._write(
             """UPDATE checkout_creation_attempts SET owner_token=?,owner_generation=owner_generation+1,
                lease_until=?,updated_at=? WHERE attempt_id=? AND phase=? AND owner_generation=?
@@ -182,6 +190,7 @@ class AttemptLedger:
         if (row["phase"], phase) not in allowed:
             raise ValueError("invalid owner transition")
         await self._persisted(row)
+        now = self._fence_time(now)
         changed = await self._write(
             """UPDATE checkout_creation_attempts SET phase=?,updated_at=?,negative_reason=?,
                submitted_at=CASE WHEN ?='submission_unknown' THEN ? ELSE submitted_at END

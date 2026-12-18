@@ -10,6 +10,10 @@ class CheckoutValidationError(CartRayError):
     pass
 
 
+class CheckoutProviderPolicyRejected(CheckoutValidationError):
+    """Definitive merchant/provider policy mismatch, not invalid buyer input."""
+
+
 class IdempotencyConflict(CartRayError):
     pass
 

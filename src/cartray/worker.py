@@ -18,6 +18,7 @@ from cartray.checkout import CheckoutService
 from cartray.compiled_catalogue import COMPILED_CATALOGUE
 from cartray.errors import (
     CheckoutInProgress,
+    CheckoutProviderPolicyRejected,
     CheckoutRecoveryRequired,
     CheckoutValidationError,
     IdempotencyConflict,
@@ -386,6 +387,10 @@ def create_app(
                 headers={**cors.response_headers(), "Cache-Control": "no-store"})
         try:
             redirect = await (await service_factory(request.env)).checkout(request_data)
+        except CheckoutProviderPolicyRejected:
+            return Response({"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                "preserve_attempt": True, "retryable": False}, status=503,
+                headers={**cors.response_headers(), "Cache-Control": "no-store"})
         except CheckoutValidationError as error:
             return Response({"error": str(error), "code": "checkout_invalid_request", "attempt_state": "unresolved",
                 "preserve_attempt": True, "retryable": False}, status=400,
@@ -512,13 +517,14 @@ async def checkout_service_from_environment(env) -> CheckoutService:
     success_url = _https_url(_required_env(env, "CARTRAY_SUCCESS_URL"), "CARTRAY_SUCCESS_URL")
     cancel_url = _https_url(_required_env(env, "CARTRAY_CANCEL_URL"), "CARTRAY_CANCEL_URL")
     client = _stripe_client(env)
-    catalogue = await build_runtime_catalogue(COMPILED_CATALOGUE, StripePriceResolver(client))
+    async def catalogue_loader():
+        return await build_runtime_catalogue(COMPILED_CATALOGUE, StripePriceResolver(client))
 
     async def invoice_preflight(policy, line_items):
         try:
             await policy.verify_provider(client, line_items)
         except CheckoutValidationError as error:
-            raise RuntimeError("invoice provider policy unavailable") from error
+            raise CheckoutProviderPolicyRejected("invoice provider policy unavailable") from error
     signer = WorkersEd25519Signer(_required_env(env, "CARTRAY_SIGNING_PRIVATE_KEY_PKCS8_B64"))
     gateway = StripeCheckoutGateway(
         client,
@@ -531,7 +537,7 @@ async def checkout_service_from_environment(env) -> CheckoutService:
     except (ValueError, TypeError):
         store_subject = None  # Optional Reviews configuration must not block checkout.
     return CheckoutService(
-        catalogue,
+        None,
         D1OrderStore(env.DB),
         gateway,
         success_url,
@@ -545,6 +551,7 @@ async def checkout_service_from_environment(env) -> CheckoutService:
         environment=environment,
         invoice_policy=invoice_policy,
         invoice_preflight=invoice_preflight,
+        catalogue_loader=catalogue_loader,
     )
 
 

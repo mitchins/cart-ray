@@ -119,6 +119,25 @@ test('connected quantity, configured permission and runtime price authority',asy
   adapter.add('ACORN-KIT');adapter.quantity('ACORN-KIT',99);assert.equal(adapter.count(),3);
   assert.equal(adapter.quantity('ACORN-KIT',NaN),false);adapter.quantity('ACORN-KIT',0);assert.equal(adapter.count(),0);
 });
+test('an empty saleable catalogue still recovers a confirmed purchase without another checkout',async()=>{
+  const {storage}=setup();let adapter=await (await freshAdapter())(presentation);adapter.add('ACORN-KIT');
+  globalThis.fetch=async()=>({ok:true,status:201,json:async()=>({session_id:'cs_test_all_held',checkout_url:'https://checkout.stripe.com/session',browser_proof:'proof'})});
+  await adapter.checkout();location.search='?checkout=complete&session_id=cs_test_all_held';
+  globalThis.fetch=async(url,request)=>{
+    if(String(url).endsWith('/catalogue'))return {ok:true,json:async()=>({...catalogue,products:[]})};
+    if(String(url).includes('/checkout-status?'))return {ok:true,json:async()=>({state:'confirmed'})};
+    if(String(url).endsWith('/checkout-access'))return {ok:true,json:async()=>({path:'/order-access#token='+'A'.repeat(43)})};
+    assert.fail(`no replacement checkout: ${request?.method}`);
+  };
+  adapter=await (await freshAdapter())(presentation);
+  assert.deepEqual(adapter.products,[]);assert.equal(adapter.add('ACORN-KIT'),false);
+  const result=await adapter.returnState();assert.equal(result.state,'confirmed');assert.ok(result.accessPath);
+  assert.equal(storage.getItem('cartray.pending-checkout.v1'),null);
+});
+test('connected catalogue still rejects mixed purchase currencies',async()=>{
+  setup();globalThis.fetch=async()=>({ok:true,json:async()=>({...catalogue,products:[...catalogue.products,{...catalogue.products[0],product_key:'OTHER',currency:'USD'}]})});
+  await assert.rejects((await freshAdapter())(presentation),/one checkout currency/);
+});
 function browserRecord(requestId='checkout_'+'b'.repeat(32),quantity=2){
   return {catalogueVersion:catalogue.version,revision:7,items:[['ACORN-KIT',quantity]],phase:'submitted',
     payload:{checkout_request_id:requestId,manifest_version:catalogue.version,items:[{product_key:'ACORN-KIT',quantity}],review_invitation_opt_in:true,review_invitation_wording_version:'review-invitation-v2'},

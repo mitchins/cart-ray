@@ -36,7 +36,7 @@ from .store import SqliteOrderStore
 
 @dataclass
 class CheckoutService:
-    catalogue: Catalogue
+    catalogue: Catalogue | None
     store: SqliteOrderStore
     gateway: PaymentGateway
     success_url: str = "https://store.invalid/purchase-complete/"
@@ -50,6 +50,16 @@ class CheckoutService:
     invoice_creation_enabled: bool = False
     invoice_policy: InvoicePolicy | None = None
     invoice_preflight: Callable[[InvoicePolicy, tuple[tuple[str, int], ...]], Awaitable[None]] | None = None
+    catalogue_loader: Callable[[], Awaitable[Catalogue]] | None = None
+
+    async def _load_catalogue(self):
+        if self.catalogue is None:
+            if self.catalogue_loader is None:
+                raise RuntimeError("checkout catalogue unavailable")
+            self.catalogue = await self.catalogue_loader()
+            if not isinstance(self.catalogue, Catalogue):
+                self.catalogue = None
+                raise RuntimeError("checkout catalogue unavailable")
 
     def __post_init__(self) -> None:
         self._validate_invoice_policy()
@@ -85,6 +95,7 @@ class CheckoutService:
         nonce = uuid4().hex
         new_order = order is None
         if new_order:
+            await self._load_catalogue()
             order = self._reconstruct_order(request, requested_items, fingerprint)
             if order.invoice_policy_json is not None and self.invoice_preflight is not None:
                 await self.invoice_preflight(InvoicePolicy.from_json(order.invoice_policy_json),
@@ -124,7 +135,7 @@ class CheckoutService:
             if issued_attempt is not None and issued_attempt["phase"] == "sealed":
                 await issued_ledger.repair_issued(issued_attempt, now=int(time.time()))
             return await self._persisted_redirect(order.order_id, fingerprint, request.browser_challenge)
-        ledger = AttemptLedger(self.store)
+        ledger = AttemptLedger(self.store, clock=time.time)
         attempt = await ledger.load(order.order_id)
         if attempt is None or attempt["phase"] == "submission_unknown":
             raise CheckoutRecoveryRequired("checkout_outcome_unresolved", "submission_unknown")
@@ -140,6 +151,7 @@ class CheckoutService:
         spec = CheckoutSpec(**{**recorded, "idempotency_key": attempt["idempotency_key"]})
         if attempt["phase"] == "prepared":
             try:
+                await self._load_catalogue()
                 if not new_order and order.invoice_policy_json is not None and self.invoice_preflight is not None:
                     await self.invoice_preflight(InvoicePolicy.from_json(order.invoice_policy_json), spec.line_items)
                 self._authorize_creation(order)
@@ -154,6 +166,8 @@ class CheckoutService:
                 nonlocal attempt
                 self._authorize_creation(order)
                 attempt = await ledger.transition(attempt, "submission_unknown", now=int(time.time()))
+                await ledger._owned_reload(attempt, token=attempt["owner_token"],
+                    generation=attempt["owner_generation"], phase="submission_unknown", now=int(time.time()))
 
             async def checkpoint(session_id, payment_intent_id, pi_state):
                 nonlocal attempt

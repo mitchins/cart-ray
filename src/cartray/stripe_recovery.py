@@ -165,10 +165,33 @@ class StripeRecoveryMixin:
         if sorted((line["price"].get("id"), line["quantity"], line["price"]["unit_amount"],
                    line.get("currency")) for line in lines) != sorted(tuple(line) for line in facts["lines"]):
             raise SettlementInconsistency("tax line facts mismatch")
-        validate_invoice(raw, spec, lines)
+        terminal_status = None
+        observed_pi = attempt["payment_intent_id"]
+
+        def validate_snapshot(snapshot):
+            nonlocal terminal_status, observed_pi
+            self._binding(snapshot, attempt, spec)
+            validate_invoice(snapshot, spec, lines)
+            total = snapshot.get("amount_total")
+            if (snapshot.get("currency") != facts["currency"] or type(total) is not int
+                    or total != sum(quantity * amount for _, quantity, amount, _ in facts["lines"])):
+                raise SettlementInconsistency("provider total or currency mismatch")
+            current_pi = snapshot.get("payment_intent")
+            if observed_pi is not None and current_pi != observed_pi:
+                raise SettlementInconsistency("observed PaymentIntent binding mismatch")
+            if current_pi is not None:
+                if not isinstance(current_pi, str) or not re.fullmatch(r"pi_[A-Za-z0-9_]+", current_pi):
+                    raise SettlementInconsistency("invalid observed PaymentIntent")
+                observed_pi = current_pi
+            status = snapshot.get("status")
+            if (status not in {"open", "complete", "expired"}
+                    or (terminal_status in {"complete", "expired"} and status != terminal_status)):
+                raise SettlementInconsistency("terminal session status changed")
+            terminal_status = status
+
+        validate_snapshot(raw)
         raw = await self.client.get(f"/v1/checkout/sessions/{session_id}", {})
-        self._binding(raw, attempt, spec)
-        validate_invoice(raw, spec, lines)
+        validate_snapshot(raw)
         pi = attempt["payment_intent_id"]
         if pi is not None:
             if raw.get("payment_intent") != pi:
@@ -190,8 +213,7 @@ class StripeRecoveryMixin:
             await self.client.post(f"/v1/checkout/sessions/{session_id}",
                 {f"metadata[{key}]": value for key, value in sealed.items()})
             verified_raw = await self.client.get(f"/v1/checkout/sessions/{session_id}", {})
-            self._binding(verified_raw, attempt, spec)
-            validate_invoice(verified_raw, spec, lines)
+            validate_snapshot(verified_raw)
             if any(verified_raw.get("metadata", {}).get(key) != value for key, value in sealed.items()):
                 raise SettlementInconsistency("seal readback mismatch")
             if self.projection_verifier is None:
@@ -208,7 +230,7 @@ class StripeRecoveryMixin:
                     or any(readback.get("metadata", {}).get(key) != value for key, value in sealed.items())):
                 raise SettlementInconsistency("PaymentIntent seal mismatch")
         latest = await self.client.get(f"/v1/checkout/sessions/{session_id}", {})
-        self._binding(latest, attempt, spec)
+        validate_snapshot(latest)
         await self._existing_projection(session_id, latest.get("metadata"), spec)
         if any(latest.get("metadata", {}).get(key) != value for key, value in sealed.items()):
             raise SettlementInconsistency("latest projection mismatch")
