@@ -102,6 +102,75 @@ STORE_ENV = {
 }
 
 
+@pytest.mark.parametrize("code,phase,retryable,delay,http", [
+    ("checkout_busy", "prepared", True, 2, 409),
+    ("checkout_retryable_pre_submission", "prepared", True, 2, 503),
+    ("checkout_outcome_unresolved", "submission_unknown", False, None, 409),
+    ("checkout_resume_pending", "session_known", True, 5, 409),
+    ("checkout_authorization_blocked", "prepared", False, None, 409),
+    ("checkout_binding_conflict", "session_known", False, None, 409),
+])
+def test_checkout_recovery_response_contract(fixture_catalogue, code, phase, retryable, delay, http):
+    from cartray.errors import CheckoutRecoveryRequired
+
+    async def factory(env):
+        return FailingCheckoutService(CheckoutRecoveryRequired(code, phase, retryable, delay))
+
+    client = FramedTestClient(create_app(factory), env=STORE_ENV)
+    status, headers, body = client.request("POST", "/checkout", json_data={
+        "checkout_request_id": "response-contract", "manifest_version": fixture_catalogue.version,
+        "items": [{"product_key": "TEST-TEMPLATE", "quantity": 1}],
+    }, headers={"origin": STOREFRONT_ORIGIN, "cf-connecting-ip": "192.0.2.1"})
+    assert status == http
+    expected = {"code": code, "attempt_state": phase, "preserve_attempt": True, "retryable": retryable}
+    if delay is not None:
+        expected["retry_after_seconds"] = delay
+    assert json.loads(body) == expected
+    headers = {key.lower(): value for key, value in headers.items()}
+    assert headers["cache-control"] == "no-store"
+    if delay is not None:
+        assert headers["retry-after"] == str(delay)
+        assert headers["access-control-expose-headers"] == "Retry-After"
+
+
+@pytest.mark.parametrize("state", ["pending", "confirmed", "expired"])
+def test_checkout_terminal_response_has_no_old_redirect(fixture_catalogue, state):
+    from cartray.models import CheckoutRecoveryStatus
+    receipt = {"order_reference": "cr_synthetic"} if state == "confirmed" else None
+
+    class TerminalService:
+        async def checkout(self, request):
+            return CheckoutRecoveryStatus(state, "cs_test_terminal", "synthetic-proof", receipt)
+
+    async def factory(env):
+        return TerminalService()
+
+    client = FramedTestClient(create_app(factory), env=STORE_ENV)
+    status, headers, body = client.request("POST", "/checkout", json_data={
+        "checkout_request_id": "terminal-contract", "manifest_version": fixture_catalogue.version,
+        "items": [{"product_key": "TEST-TEMPLATE", "quantity": 1}],
+    }, headers={"origin": STOREFRONT_ORIGIN, "cf-connecting-ip": "192.0.2.1"})
+    assert status == 200
+    result = json.loads(body)
+    assert result == {"state": state, "session_id": "cs_test_terminal", "browser_proof": "synthetic-proof",
+                      **({"receipt": receipt} if receipt else {})}
+    assert {key.lower(): value for key, value in headers.items()}["cache-control"] == "no-store"
+
+
+def test_generic_checkout_failure_is_typed_and_not_cacheable(fixture_catalogue):
+    async def factory(env):
+        return FailingCheckoutService(TimeoutError("synthetic outage"))
+    client = FramedTestClient(create_app(factory), env=STORE_ENV)
+    status, headers, body = client.request("POST", "/checkout", json_data={
+        "checkout_request_id": "generic-error", "manifest_version": fixture_catalogue.version,
+        "items": [{"product_key": "TEST-TEMPLATE", "quantity": 1}],
+    }, headers={"origin": STOREFRONT_ORIGIN, "cf-connecting-ip": "192.0.2.1"})
+    assert status == 503
+    assert json.loads(body) == {"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                                "preserve_attempt": True, "retryable": False}
+    assert {key.lower(): value for key, value in headers.items()}["cache-control"] == "no-store"
+
+
 @dataclass
 class RecordingSettlementService:
     events: list = None
@@ -215,7 +284,8 @@ def test_checkout_route_maps_domain_validation_to_bad_request(fixture_catalogue)
     )
 
     assert status == 400
-    assert json.loads(body) == {"error": "catalogue refresh required"}
+    assert json.loads(body) == {"error": "catalogue refresh required", "code": "checkout_invalid_request",
+                              "attempt_state": "unresolved", "preserve_attempt": True, "retryable": False}
     assert headers["Access-Control-Allow-Origin"] == STOREFRONT_ORIGIN
 
 
@@ -339,7 +409,8 @@ def test_checkout_route_fails_closed_for_unavailable_configuration(fixture_catal
     )
 
     assert status == 503
-    assert json.loads(body) == {"error": "checkout unavailable"}
+    assert json.loads(body) == {"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                                "preserve_attempt": True, "retryable": False}
     assert headers["Access-Control-Allow-Origin"] == STOREFRONT_ORIGIN
 
 

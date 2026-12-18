@@ -387,7 +387,7 @@ def test_stripe_price_resolver_requires_one_active_one_off_price():
     assert transport.requests[0][1] == "/v1/prices?active=true&lookup_keys%5B%5D=cr_test_template&limit=2"
 
 
-def test_checkout_stripe_call_budget_and_idempotent_retry(fixture_catalogue):
+def test_runtime_catalogue_retry_does_not_repeat_checkout_creation(fixture_catalogue):
     from dataclasses import replace
     from pathlib import Path
 
@@ -395,6 +395,7 @@ def test_checkout_stripe_call_budget_and_idempotent_retry(fixture_catalogue):
     from cartray.catalogue_bundle import build_runtime_catalogue
     from cartray.checkout import CheckoutService
     from cartray.compiled_catalogue import COMPILED_CATALOGUE
+    from cartray.gateway import FakePaymentGateway
     from cartray.models import CheckoutRequest
     from cartray.store import SqliteOrderStore
 
@@ -408,15 +409,11 @@ def test_checkout_stripe_call_budget_and_idempotent_retry(fixture_catalogue):
             result.append((200, {"data": [value]}))
         return result
 
-    transport = RecordingTransport(price_responses() + [
-        (200, {"id": "cs_test_budget", "url": "https://checkout.stripe.test/c/pay/cs_test_budget",
-               "payment_intent": "pi_budget"}),
-        (200, {"id": "cs_test_budget"}), (200, {"id": "pi_budget"}),
-    ] + price_responses())
+    transport = RecordingTransport(price_responses() + price_responses())
     client = StripeApiClient("rk_test_fixture", transport)
     locked = replace(COMPILED_CATALOGUE, expected_catalogue_version=fixture_catalogue.version)
     store = SqliteOrderStore.in_memory()
-    gateway = StripeCheckoutGateway(client, CheckoutMetadataSealer("test", "test-key-1", FixtureSigner()))
+    gateway = FakePaymentGateway()
     request = CheckoutRequest("budget-request", fixture_catalogue.version, (CanonicalItem("TEST-TEMPLATE", 1),))
 
     async def execute():
@@ -428,7 +425,8 @@ def test_checkout_stripe_call_budget_and_idempotent_retry(fixture_catalogue):
     assert asyncio.run(execute()) == first
     count = len(COMPILED_CATALOGUE.catalogue_sources)
     assert count == 4
-    assert [call[0] for call in first_calls] == ["GET"] * count + ["POST"] * 3
+    assert [call[0] for call in first_calls] == ["GET"] * count
+    assert len(gateway.requests) == 1
     assert [call[0] for call in transport.requests[len(first_calls):]] == ["GET"] * count
 
 

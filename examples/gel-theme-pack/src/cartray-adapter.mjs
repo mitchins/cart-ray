@@ -4,6 +4,7 @@ import {
   createCheckoutAndStorePending, processCheckoutReturn, pollCheckoutDetails,
   confirmedCheckoutView, expiredCheckoutView, unconfirmedCheckoutView, cancelledCheckoutView,
   loadBrowserAttempt, reconcileBrowserAttempt, checkoutRecoveryPath, browserStorage,
+  checkoutRecoveryMessage,
 } from './core-storefront.js';
 
 export async function createAdapter(config) {
@@ -33,7 +34,7 @@ export async function createAdapter(config) {
         revision:browserAttempt.revision,items:browserAttempt.items,
         permission:browserAttempt.payload.review_invitation_opt_in===true,
         wordingVersion:browserAttempt.payload.review_invitation_wording_version,nativeHandover:true,browserAttempt:true,
-        hasBrowserChallenge:browserAttempt.payload.browser_challenge!==undefined};
+        hasBrowserChallenge:browserAttempt.payload.browser_challenge!==undefined,recovery:browserAttempt.recovery};
     }
     if(validAttempt(legacy) && legacy.catalogueVersion===catalogue.version)return legacy;
     try {storage?.removeItem(attemptKey);} catch { /* storage is optional */ }
@@ -108,6 +109,7 @@ export async function createAdapter(config) {
     checkoutLocked:params.get('checkout')==='complete',
     attemptPending:Boolean(attempt)||attemptReadUnknown,
     get cartRecoveryPending(){return cartRecoveryPending;},
+    get checkoutRecovery(){return attempt?.recovery?{message:checkoutRecoveryMessage(attempt.recovery),retryAt:attempt.recovery.retryAt}:null;},
     getCart(){return products.filter(p=>cart.has(p.product_key)).map(p=>({...p,quantity:cart.get(p.product_key)}));},
     count(){return this.getCart().reduce((n,p)=>n+p.quantity,0);},
     subtotal(){return this.getCart().reduce((n,p)=>n+p.quantity*p.amount_minor,0);},
@@ -201,24 +203,11 @@ export async function createAdapter(config) {
         attempt=null;this.attemptPending=false;
         return result.state?checkoutRecoveryPath(location.pathname,result):result.url;
       }catch(error){
-        // A 400 is a definitive validation rejection. Network failures, 409
-        // in-progress responses and server errors retain the idempotency key.
-        if(error.checkoutStatus===400)releaseLegacyAttempt(submittedRequestId);
         if(error.receiptRecoveryRequired)cartRecoveryPending=true;
         if(error.cartStateUnknown)markUnknownState(this);
         else{
           if(error.storageRecoveryRequired)markUnknownState(this);
           try{refreshAttemptState(this);}catch{ /* Unknown state remains frozen until a successful read. */ }
-        }
-        if(error.checkoutStatus===400&&!this.attemptPending&&!cartRecoveryPending){
-          try{
-            // A rejected frozen request does not own a newer saved cart.
-            const saved=storage?readRecoveredCart():null;
-            if(saved&&(saved.revision!==revision||JSON.stringify(cartSnapshot(saved.cart))!==JSON.stringify(cartSnapshot(cart))))cartRecoveryPending=true;
-            else reconcileEditableCart();
-          }catch{
-            markUnknownState(this);error.cartStateUnknown=true;
-          }
         }
         this.checkoutLocked=false;throw error;
       }
@@ -241,7 +230,7 @@ export async function createAdapter(config) {
       if(params.get('checkout')!=='complete'&&!recovered)return null;
       const result=await processCheckoutReturn({configuration:source,sessionId,storage,catalogue,cart,revision,
         poll:recovered?async()=>recovered:pollCheckoutDetails});
-      const view=result.state==='confirmed'?confirmedCheckoutView(result.cleared,result.receipt,products):result.state==='expired'?expiredCheckoutView():unconfirmedCheckoutView(result.state);
+      const view=result.state==='confirmed'?confirmedCheckoutView(result.cleared,result.receipt,products,result.storageRecoveryRequired):result.state==='expired'?expiredCheckoutView():unconfirmedCheckoutView(result.state);
       this.checkoutLocked=view.checkoutLocked;
       if(result.cleared)revision=0;
       if(result.state==='confirmed'||result.state==='expired'){
@@ -256,7 +245,9 @@ export async function createAdapter(config) {
       // Return polling never reapplies cart preferences: another tab may own newer/frozen state.
       // The next editable cart load applies its presentation cap before showing controls.
       if(result.state==='expired')history.replaceState(null,'',location.pathname);
-      returnResult={state:result.state||'unavailable',...view,...(result.accessPath?{accessPath:result.accessPath}:{})};return returnResult;
+      const returned={state:result.state||'unavailable',...view,...(result.storageRecoveryRequired?{storageRecoveryRequired:true}:{}),...(result.accessPath?{accessPath:result.accessPath}:{})};
+      if(!result.storageRecoveryRequired)returnResult=returned;
+      return returned;
     },
   };
   return adapter;

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from uuid import uuid4
 
+from .attempt_schema import ATTEMPT_SCHEMA
 from .errors import CheckoutInProgress, IdempotencyConflict, SettlementInconsistency
 from .models import (
     REVIEW_INVITATION_WORDING_VERSION,
@@ -232,6 +233,7 @@ BEGIN
 END;
 """
 
+SCHEMA += ATTEMPT_SCHEMA
 
 @dataclass(frozen=True)
 class CheckoutStart:
@@ -329,21 +331,23 @@ class SqliteOrderStore:
     def in_memory(cls, *, lease_seconds: int = 60) -> SqliteOrderStore:
         return cls(sqlite3.connect(":memory:"), lease_seconds=lease_seconds)
 
-    async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None) -> CheckoutStart:
+    async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None,
+                            prepared_attempt=None) -> CheckoutStart:
         try:
-            return await self._start_or_load(order, nonce=nonce, now=now)
+            return await self._start_or_load(order, nonce=nonce, now=now, prepared_attempt=prepared_attempt)
         except sqlite3.IntegrityError:
             winner = await self.find_order_by_request(order.checkout_request_id, order.request_fingerprint)
             if winner is None:
                 raise
-            return await self._start_or_load(winner, nonce=nonce, now=now)
+            return await self._start_or_load(winner, nonce=nonce, now=now, prepared_attempt=prepared_attempt)
 
     async def browser_handover_context(self, order_id):
         return self.connection.execute("""SELECT o.order_id,o.request_fingerprint,o.created_at,
             s.external_session_id,s.redirect_url FROM orders o JOIN checkout_sessions s USING(order_id)
             WHERE o.order_id=?""", (order_id,)).fetchone()
 
-    async def _start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None) -> CheckoutStart:
+    async def _start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None,
+                             prepared_attempt=None) -> CheckoutStart:
         now = int(time.time()) if now is None else now
         with self.connection:
             row = self.connection.execute(
@@ -361,16 +365,14 @@ class SqliteOrderStore:
                 )
                 if redirect:
                     return CheckoutStart(row["order_id"], False, row["state"], row["projection_nonce"], redirect)
+                if prepared_attempt is not None:
+                    return CheckoutStart(row["order_id"], False, row["state"], row["projection_nonce"], None)
                 if row["lease_expires_at"] is not None and row["lease_expires_at"] > now:
                     raise CheckoutInProgress("checkout creation is already in progress")
-                self.connection.execute(
-                    """UPDATE checkout_sessions
-                       SET lease_expires_at = ?, creation_attempt = creation_attempt + 1, updated_at = ?
-                       WHERE order_id = (SELECT order_id FROM orders WHERE checkout_request_id = ?)""",
-                    (now + self.lease_seconds, now, order.checkout_request_id),
-                )
-                return CheckoutStart(row["order_id"], True, row["state"], row["projection_nonce"], None)
+                return CheckoutStart(row["order_id"], False, row["state"], row["projection_nonce"], None)
 
+            if prepared_attempt is not None:
+                prepared_attempt.validate_order(order, nonce)
             self.connection.execute(
                 """INSERT INTO orders
                    (order_id, checkout_request_id, request_fingerprint, manifest_version, items_digest,
@@ -440,17 +442,31 @@ class SqliteOrderStore:
                     # No grant is recorded, so invitation authorization remains held.
                     pass
             self._insert_outbox(order.order_id, "OrderCreated", {"order_id": order.order_id}, now)
+            if prepared_attempt is not None:
+                sql, args = prepared_attempt.insertion(order.order_id, now)
+                self.connection.execute(sql, args)
             return CheckoutStart(order.order_id, True, "creating", nonce, None)
 
-    async def attach_redirect(self, order_id: str, redirect: CheckoutRedirect, *, now: int | None = None) -> None:
+    async def attach_redirect(self, order_id: str, redirect: CheckoutRedirect, *, now: int | None = None,
+                              attempt=None) -> None:
         now = int(time.time()) if now is None else now
         with self.connection:
             updated = self.connection.execute(
                 """UPDATE checkout_sessions
                    SET state = 'redirect_issued', external_session_id = ?, redirect_url = ?,
                        lease_expires_at = NULL, updated_at = ?
-                   WHERE order_id = ? AND redirect_url IS NULL""",
-                (redirect.session_id, redirect.url, now, order_id),
+                   WHERE order_id = ? AND redirect_url IS NULL AND settlement_state='pending'
+                   AND (external_session_id IS NULL OR external_session_id=?)
+                   AND (NOT EXISTS (SELECT 1 FROM checkout_creation_attempts WHERE order_id=checkout_sessions.order_id)
+                       OR EXISTS (SELECT 1 FROM checkout_creation_attempts a
+                       WHERE a.order_id=checkout_sessions.order_id AND a.attempt_id=? AND a.phase='sealed'
+                       AND checkout_sessions.state='sealed' AND checkout_sessions.external_session_id=a.session_id
+                       AND a.owner_token=? AND a.owner_generation=? AND a.lease_until>?
+                       AND a.session_id=? AND a.spec_digest=?))""",
+                (redirect.session_id, redirect.url, now, order_id, redirect.session_id,
+                 *((None, None, None, now, redirect.session_id, None) if attempt is None else (
+                     attempt["attempt_id"], attempt["owner_token"],
+                     attempt["owner_generation"], now, redirect.session_id, attempt["spec_digest"]))),
             )
             if updated.rowcount == 1:
                 return
@@ -525,7 +541,7 @@ class SqliteOrderStore:
         return _checkout_receipt(self.connection.execute(_CHECKOUT_RECEIPT_SQL, (session_id,)).fetchall())
 
     async def claim_reconciliation_candidates(
-        self, *, now: int, stale_before: int, limit: int, lease_seconds: int
+        self, *, now: int, stale_before: int, limit: int, lease_seconds: int, target_order_id=None
     ) -> tuple[ReconciliationCandidate, ...]:
         if limit < 1 or lease_seconds < 1:
             raise ValueError("reconciliation claim bounds must be positive")
@@ -536,12 +552,13 @@ class SqliteOrderStore:
                    LEFT JOIN checkout_reconciliations AS r USING(order_id)
                    WHERE s.settlement_state = 'pending'
                      AND s.external_session_id IS NOT NULL
+                     AND (? IS NULL OR s.order_id=?)
                      AND s.updated_at <= ?
                      AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?)
                      AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= ?)
                    ORDER BY COALESCE(r.next_attempt_at, s.updated_at), s.order_id
                    LIMIT ?""",
-                (stale_before, now, now, limit),
+                (target_order_id, target_order_id, stale_before, now, now, limit),
             ).fetchall()
             claimed: list[ReconciliationCandidate] = []
             for row in rows:
@@ -978,27 +995,21 @@ class D1OrderStore:
             s.external_session_id,s.redirect_url FROM orders o JOIN checkout_sessions s USING(order_id)
             WHERE o.order_id=?""", order_id)
 
-    async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None) -> CheckoutStart:
+    async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None,
+                            prepared_attempt=None) -> CheckoutStart:
         now = int(time.time()) if now is None else now
         existing = await self._checkout_start(order.checkout_request_id, order.request_fingerprint)
         if existing is not None:
             if existing.redirect is not None:
                 return existing
+            if prepared_attempt is not None:
+                return existing
             if existing.state == "creating" and await self._lease_is_current(existing.order_id, now):
                 raise CheckoutInProgress("checkout creation is already in progress")
-            result = (
-                await self.database.prepare(
-                    "UPDATE checkout_sessions SET lease_expires_at = ?, creation_attempt = creation_attempt + 1, "
-                    "updated_at = ? WHERE order_id = ? AND redirect_url IS NULL "
-                    "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)"
-                )
-                .bind(now + self.lease_seconds, now, existing.order_id, now)
-                .run()
-            )
-            if _changes(result) != 1:
-                raise CheckoutInProgress("checkout creation is already in progress")
-            return CheckoutStart(existing.order_id, True, existing.state, existing.nonce, None)
+            return existing
 
+        if prepared_attempt is not None:
+            prepared_attempt.validate_order(order, nonce)
         statements = [
             self.database.prepare(
                 "INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
@@ -1042,6 +1053,9 @@ class D1OrderStore:
                 ).bind(order.order_id, "OrderCreated", json.dumps({"order_id": order.order_id}), now),
             ]
         )
+        if prepared_attempt is not None:
+            sql, args = prepared_attempt.insertion(order.order_id, now)
+            statements.append(self.database.prepare(sql).bind(*args))
         try:
             if order.review_invitation_policy_enabled:
                 wording_version, wording = review_invitation_disclosure(
@@ -1075,17 +1089,28 @@ class D1OrderStore:
             winner = await self._checkout_start(order.checkout_request_id, order.request_fingerprint)
             if winner is None:
                 raise
-            return await self.start_or_load(order, nonce=nonce, now=now)
+            return winner
         return CheckoutStart(order.order_id, True, "creating", nonce, None)
 
-    async def attach_redirect(self, order_id: str, redirect: CheckoutRedirect, *, now: int | None = None) -> None:
+    async def attach_redirect(self, order_id: str, redirect: CheckoutRedirect, *, now: int | None = None,
+                              attempt=None) -> None:
         now = int(time.time()) if now is None else now
         updated = await (
             self.database.prepare(
                 """UPDATE checkout_sessions SET state = 'redirect_issued', external_session_id = ?, redirect_url = ?,
-               lease_expires_at = NULL, updated_at = ? WHERE order_id = ? AND redirect_url IS NULL"""
+               lease_expires_at = NULL, updated_at = ? WHERE order_id = ? AND redirect_url IS NULL
+               AND settlement_state='pending' AND (external_session_id IS NULL OR external_session_id=?)
+               AND (NOT EXISTS (SELECT 1 FROM checkout_creation_attempts WHERE order_id=checkout_sessions.order_id)
+                   OR EXISTS (SELECT 1 FROM checkout_creation_attempts a
+                   WHERE a.order_id=checkout_sessions.order_id AND a.attempt_id=? AND a.phase='sealed'
+                   AND checkout_sessions.state='sealed' AND checkout_sessions.external_session_id=a.session_id
+                   AND a.owner_token=? AND a.owner_generation=? AND a.lease_until>?
+                   AND a.session_id=? AND a.spec_digest=?))"""
             )
-            .bind(redirect.session_id, redirect.url, now, order_id)
+            .bind(redirect.session_id, redirect.url, now, order_id, redirect.session_id,
+                  *((None, None, None, now, redirect.session_id, None) if attempt is None else (
+                      attempt["attempt_id"], attempt["owner_token"],
+                      attempt["owner_generation"], now, redirect.session_id, attempt["spec_digest"])))
             .run()
         )
         if _changes(updated) == 1:
@@ -1116,7 +1141,7 @@ class D1OrderStore:
         return _checkout_receipt(_results(result))
 
     async def claim_reconciliation_candidates(
-        self, *, now: int, stale_before: int, limit: int, lease_seconds: int
+        self, *, now: int, stale_before: int, limit: int, lease_seconds: int, target_order_id=None
     ) -> tuple[ReconciliationCandidate, ...]:
         if limit < 1 or lease_seconds < 1:
             raise ValueError("reconciliation claim bounds must be positive")
@@ -1127,13 +1152,14 @@ class D1OrderStore:
                    LEFT JOIN checkout_reconciliations AS r USING(order_id)
                    WHERE s.settlement_state = 'pending'
                      AND s.external_session_id IS NOT NULL
+                     AND (? IS NULL OR s.order_id=?)
                      AND s.updated_at <= ?
                      AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?)
                      AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= ?)
                    ORDER BY COALESCE(r.next_attempt_at, s.updated_at), s.order_id
                    LIMIT ?"""
             )
-            .bind(stale_before, now, now, limit)
+            .bind(target_order_id, target_order_id, stale_before, now, now, limit)
             .all()
         )
         claimed: list[ReconciliationCandidate] = []

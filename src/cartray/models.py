@@ -172,3 +172,11 @@ class CheckoutRedirect:
     session_id: str
     url: str
     browser_proof: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckoutRecoveryStatus:
+    state: str
+    session_id: str
+    browser_proof: str | None = None
+    receipt: dict | None = None

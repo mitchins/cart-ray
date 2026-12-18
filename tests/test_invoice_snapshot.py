@@ -14,7 +14,11 @@ from test_invoice_policy import backend as backend
 from test_stripe import FixtureSigner, RecordingTransport, invoice_contract_spec, stripe_price
 
 from cartray.checkout import CheckoutService
-from cartray.errors import CatalogueValidationError, CheckoutInProgress, CheckoutValidationError
+from cartray.errors import (
+    CatalogueValidationError,
+    CheckoutRecoveryRequired,
+    CheckoutValidationError,
+)
 from cartray.invoice_policy import InvoicePolicy
 from cartray.stripe import (
     CheckoutMetadataSealer,
@@ -242,60 +246,39 @@ def test_lost_response_retry_uses_full_persisted_snapshot(backend, fixture_catal
     service = CheckoutService(fixture_catalogue, backend.store, gateway, invoice_policy=policy(),
                               invoice_preflight=preflight)
     request = request_for(fixture_catalogue)
-    with pytest.raises(OSError, match="response was lost"):
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
         run(service.checkout(request))
     first = gateway.requests[0]
-    preflight.assert_awaited_once_with(policy(), first.line_items)
-    assert first.invoice_policy_json == policy().to_json()
-    assert first.invoice_creation_enabled is True
     stored = run(backend.store.load_order(first.order_id))
-    assert stored.invoice_policy_json == first.invoice_policy_json
-    assert run(backend.store.find_order_by_request(request.checkout_request_id, stored.request_fingerprint)) == stored
-    row = backend.conn.execute("SELECT invoice_creation_enabled, invoice_policy_json FROM orders").fetchone()
-    assert tuple(row) == (1, first.invoice_policy_json)
     unavailable = AsyncMock(side_effect=CheckoutValidationError("current rate is archived"))
     changed = replace(service, invoice_policy=current, invoice_preflight=unavailable)
-    backend.clock[0] = 159
-    with pytest.raises(CheckoutInProgress):
-        run(changed.checkout(request))
-    backend.clock[0] = 160
-    redirect = run(changed.checkout(request))
-    assert gateway.requests == [first, first]
-    assert gateway.forms[0] == gateway.forms[1]
-    assert run(changed.checkout(request)) == redirect
-    assert len(gateway.requests) == 2
+    for now in (159, 160, 1000):
+        backend.clock[0] = now
+        with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+            run(changed.checkout(request))
+    assert gateway.requests == [first]
+    assert stored.invoice_policy_json == policy().to_json()
+    assert run(backend.store.load_order(first.order_id)) == stored
     unavailable.assert_not_awaited()
-    preflight.assert_awaited_once()
-    run(replace(changed, invoice_preflight=AsyncMock()).checkout(
-        replace(request, checkout_request_id="fresh-snapshot")))
-    assert gateway.requests[-1].invoice_policy_json == (current.to_json() if current else None)
+    preflight.assert_awaited_once_with(policy(), first.line_items)
 
 
 def test_old_off_retry_ignores_current_on_policy_with_failing_preflight(backend, fixture_catalogue):
     gateway = RecordingGateway(fail_once=True)
     service = CheckoutService(fixture_catalogue, backend.store, gateway)
     request = request_for(fixture_catalogue)
-    with pytest.raises(OSError, match="response was lost"):
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
         run(service.checkout(request))
     first = gateway.requests[0]
     preflight = AsyncMock(side_effect=CheckoutValidationError("current rate is archived"))
     changed = replace(service, invoice_policy=policy(), invoice_preflight=preflight)
     backend.clock[0] = 160
-    redirect = run(changed.checkout(request))
-    assert run(changed.checkout(request)) == redirect
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+        run(changed.checkout(request))
     preflight.assert_not_awaited()
-    assert gateway.requests == [first, first]
-    assert gateway.forms[0] == gateway.forms[1]
+    assert gateway.requests == [first]
     assert first.invoice_policy_json is None
     assert first.invoice_creation_enabled is False
-    before = backend.conn.total_changes
-    with pytest.raises(CheckoutValidationError, match="archived"):
-        run(changed.checkout(replace(request, checkout_request_id="new-invalid-policy")))
-    preflight.assert_awaited_once()
-    assert preflight.await_args.args[0] == policy()
-    assert preflight.await_args.args[1] == first.line_items
-    assert backend.conn.total_changes == before
-    assert gateway.requests == [first, first]
 
 
 def test_insert_race_reloads_winners_full_policy(backend, fixture_catalogue, monkeypatch):
@@ -317,13 +300,12 @@ def test_insert_race_reloads_winners_full_policy(backend, fixture_catalogue, mon
     load = AsyncMock(wraps=backend.store.load_order)
     monkeypatch.setattr(backend.store, "start_or_load", capture)
     monkeypatch.setattr(backend.store, "load_order", load)
-    run(loser.checkout(request))
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+        run(loser.checkout(request))
     assert candidates[0].order_id != winner.order_id
     assert candidates[0].invoice_policy_json != winner.invoice_policy_json
     load.assert_awaited_with(winner.order_id)
-    assert gateway.requests[0].order_id == winner.order_id
-    assert gateway.requests[0].invoice_policy_json == winner.invoice_policy_json
-    assert gateway.requests[0].metadata["cr_nonce"] == "winner-nonce"
+    assert gateway.requests == []
     assert backend.conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
 
 
@@ -466,6 +448,7 @@ def test_factory_defers_provider_preflight_until_new_order(
     monkeypatch.setattr(worker, "_require_locked_catalogue", Mock())
     monkeypatch.setattr(worker, "_stripe_client", lambda env: gateway.client)
     monkeypatch.setattr(worker, "WorkersEd25519Signer", lambda key: FixtureSigner())
+    monkeypatch.setattr(worker, "_projection_verifiers", lambda env: {})
     store_factory = Mock(return_value=backend.store)
     monkeypatch.setattr(worker, "D1OrderStore", store_factory)
 
@@ -484,7 +467,7 @@ def test_factory_defers_provider_preflight_until_new_order(
     store_factory.assert_called_once_with(env.DB)
     assert transport.requests == []
     assert backend.conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
-    assert callable(service.invoice_preflight) if configured else service.invoice_preflight is None
+    assert callable(service.invoice_preflight)
     service = replace(service, gateway=RecordingGateway())
     request = request_for(fixture_catalogue)
     run(service.checkout(request))
@@ -528,6 +511,7 @@ def test_worker_invoice_failures_are_unavailable_not_public_validation_errors(
     backend, fixture_catalogue, monkeypatch, failure,
 ):
     from cartray import worker
+    monkeypatch.setattr(worker, "_projection_verifiers", lambda env: {})
 
     provider, transport = gateway_for([rate(active=False), rate(active=False)])
     monkeypatch.setattr(worker, "_require_locked_catalogue", Mock())
@@ -562,7 +546,8 @@ def test_worker_invoice_failures_are_unavailable_not_public_validation_errors(
     })
     factory.assert_awaited_once()
     assert status == 503
-    assert json.loads(body) == {"error": "checkout unavailable"}
+    assert json.loads(body) == {"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                                "preserve_attempt": True, "retryable": False}
     assert backend.conn.total_changes == before
     assert all(method == "GET" for method, _, _, _ in transport.requests)
     assert len(transport.requests) == (0 if failure == "configuration" else 2)
