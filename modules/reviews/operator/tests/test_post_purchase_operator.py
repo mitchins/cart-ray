@@ -184,7 +184,7 @@ def deployed(tmp_path, monkeypatch, request):
                      "CREATE TABLE checkout_sessions(order_id TEXT PRIMARY KEY, state TEXT);"
                      "CREATE TABLE outbox(id INTEGER PRIMARY KEY, order_id TEXT, event_type TEXT);"
                      "CREATE TABLE cartray_operator_migrations(namespace TEXT, position INT, path TEXT, checksum TEXT);"
-                     "INSERT INTO cartray_operator_migrations VALUES ('commerce', 1, 'fixture', 'hash');")
+                     )
     for migration in ("0005_review_invitation_checkout_grants.sql", "0006_post_purchase_actions.sql",
                       "0007_post_purchase_checkpoint.sql"):
         db.executescript((ROOT / "migrations" / migration).read_text())
@@ -193,8 +193,10 @@ def deployed(tmp_path, monkeypatch, request):
         api.public_source = options['namespace']+'-source'
     install = Installation(path, credentials, api)
     install.vault(create=True)
-    install.state.update(workers_subdomain="account", phase="migrated", migration_ledgers={
-        "commerce": [{"position": 1, "path": "fixture", "checksum": "hash"}]})
+    ledger = install.source_migration_ledger(install.migrations()['commerce'])
+    db.executemany('INSERT INTO cartray_operator_migrations VALUES (?,?,?,?)',
+                   [('commerce', row['position'], row['path'], row['checksum']) for row in ledger])
+    install.state.update(workers_subdomain="account", phase="migrated", migration_ledgers={'commerce': ledger})
     install.state["resources"]["database:commerce"] = {"id": "database", "name": install.name("commerce")}
     for role in install.roles:
         install.state["resources"]["worker:" + role] = {"id": install.name(role), "name": install.name(role)}

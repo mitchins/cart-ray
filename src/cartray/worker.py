@@ -322,10 +322,16 @@ def create_app(
             resolved_catalogue = catalogue_factory(request.env)
             if inspect.isawaitable(resolved_catalogue):
                 resolved_catalogue = await resolved_catalogue
+            manifest = resolved_catalogue.public_manifest()
+            raw_policy = getattr(request.env, "CARTRAY_CHECKOUT_EMAIL_POLICY", None)
+            if raw_policy is not None:
+                from cartray.checkout_email_policy import CheckoutEmailPolicy
+                CheckoutEmailPolicy.from_json(raw_policy)
+                manifest["checkout_email_required"] = True
         except Exception:
             return Response({"error": "catalogue unavailable"}, status=503, headers=cors.response_headers())
         return Response(
-            resolved_catalogue.public_manifest(), headers={**cors.response_headers(), "Cache-Control": "no-store"}
+            manifest, headers={**cors.response_headers(), "Cache-Control": "no-store"}
         )
 
     @app.post("/checkout-access")
@@ -393,6 +399,10 @@ def create_app(
                 "preserve_attempt": True, "retryable": False}, status=503,
                 headers={**cors.response_headers(), "Cache-Control": "no-store"})
         except CheckoutValidationError as error:
+            from cartray.errors import CheckoutEmailAdmissionError
+            if isinstance(error, CheckoutEmailAdmissionError):
+                return Response({"error": str(error), "code": "email_admission"}, status=400,
+                                headers={**cors.response_headers(), "Cache-Control": "no-store"})
             return Response({"error": str(error), "code": "checkout_invalid_request", "attempt_state": "unresolved",
                 "preserve_attempt": True, "retryable": False}, status=400,
                 headers={**cors.response_headers(), "Cache-Control": "no-store"})
@@ -507,6 +517,12 @@ def _stripe_client(env):
 
 
 async def checkout_service_from_environment(env) -> CheckoutService:
+    from cartray.checkout_email_policy import CheckoutEmailPolicy
+    raw_email_policy = getattr(env, "CARTRAY_CHECKOUT_EMAIL_POLICY", None)
+    try:
+        email_policy = CheckoutEmailPolicy.from_json(raw_email_policy) if raw_email_policy is not None else None
+    except CheckoutValidationError as error:
+        raise RuntimeError("checkout email configuration unavailable") from error
     from cartray.invoice_policy import InvoicePolicy
     raw_invoice_policy = getattr(env, "CARTRAY_INVOICE_POLICY", None)
     try:
@@ -551,6 +567,7 @@ async def checkout_service_from_environment(env) -> CheckoutService:
         merchant_id=getattr(env, "CARTRAY_MERCHANT_ID", None),
         environment=environment,
         invoice_policy=invoice_policy,
+        email_policy=email_policy,
         invoice_preflight=invoice_preflight,
         catalogue_loader=catalogue_loader,
     )

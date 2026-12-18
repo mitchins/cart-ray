@@ -9,6 +9,7 @@ const attemptLocks = new Map();
 const volatileStores = new WeakMap();
 const noStorageAttempts = new Map();
 const persistedAttempts = new WeakSet();
+const checkoutEmails = new Map();
 const uncertainStorageAttempts = new WeakSet();
 const recoveryWaits = new WeakMap();
 
@@ -339,9 +340,19 @@ async function requestCheckoutRedirect(configuration, payload, fetchImpl, signal
     const error = new Error("Checkout could not be started.");
     error.checkoutStatus = response.status;
     error.recovery = conservativeRecovery();
-    try { error.recovery = checkoutErrorRecovery(await boundedErrorJSON(response)); } catch { /* Unknown outcome retains authority. */ }
-    Object.assign(error, error.recovery);
-    error.message = checkoutRecoveryMessage(error.recovery);
+    try {
+      const body = await boundedErrorJSON(response);
+      if (response.status === 400 && body?.code === 'email_admission') error.checkoutCode = 'email_admission';
+      error.recovery = checkoutErrorRecovery(body);
+    } catch { /* Unknown outcome retains authority. */ }
+    if (error.checkoutCode === 'email_admission') {
+      delete error.recovery;
+      error.code = 'email_admission';
+      error.message = checkoutRecoveryMessage({code: 'email_admission'});
+    } else {
+      Object.assign(error, error.recovery);
+      error.message = checkoutRecoveryMessage(error.recovery);
+    }
     throw error;
   }
   const result = await response.json();
@@ -389,7 +400,7 @@ async function boundedErrorJSON(response) {
 
 function validRecoveryFields(body) {
   const codes = ["checkout_busy", "checkout_retryable_pre_submission", "checkout_outcome_unresolved",
-    "checkout_resume_pending", "checkout_authorization_blocked", "checkout_binding_conflict", "idempotency_conflict", "checkout_invalid_request"];
+    "checkout_resume_pending", "checkout_authorization_blocked", "checkout_binding_conflict", "idempotency_conflict", "checkout_invalid_request", "email_admission"];
   const states = ["creating", "prepared", "not_submitted", "submission_unknown", "session_known", "session_created", "sealed", "issued", "redirect_issued", "unresolved", "blocked"];
   const retryCodes = ["checkout_busy", "checkout_retryable_pre_submission", "checkout_resume_pending"];
   if (!body || !codes.includes(body.code) || !states.includes(body.attempt_state) || body.preserve_attempt !== true ||
@@ -429,6 +440,7 @@ function checkoutErrorRecovery(body) {
 
 export function checkoutRecoveryMessage(recovery) {
   const messages = {
+    email_admission: "This email address cannot be used for checkout. Check the address and try again.",
     checkout_busy: "Your checkout is being prepared.",
     checkout_retryable_pre_submission: "Checkout preparation is temporarily unavailable.",
     checkout_resume_pending: "Your existing checkout is being recovered.",
@@ -438,16 +450,20 @@ export function checkoutRecoveryMessage(recovery) {
     checkout_invalid_request: "This checkout request could not be accepted. Your original checkout is saved. Contact the store for help.",
   };
   const message = messages[recovery?.code] ?? "Your checkout outcome is not yet known. Your original checkout is saved. You can resume the same request.";
+  if (recovery?.code === 'email_admission' && recovery.preserve_attempt) {
+    return `${message} Your saved checkout request is retained; use its original email address to resume it.`;
+  }
   return recovery?.retryable ? `${message} Try the same checkout again in ${Math.max(0, Math.ceil(((recovery.retryAt ?? Date.now()) - Date.now()) / 1000))} seconds.` : message;
 }
 
-export async function createCheckoutAndStorePending({ configuration, catalogueVersion, cart, revision, requestId, storage, fetchImpl, reviewInvitationOptIn = undefined, reviewInvitationWordingVersion = undefined, receiptOnly = false, legacyAttempt = false, expectedRequestId = undefined }) {
+export async function createCheckoutAndStorePending({ configuration, catalogueVersion, cart, revision, requestId, storage, fetchImpl, email = undefined, reviewInvitationOptIn = undefined, reviewInvitationWordingVersion = undefined, receiptOnly = false, legacyAttempt = false, expectedRequestId = undefined }) {
   const key = attemptKey(configuration);
   const volatileAttempts = attemptsFor(storage);
   const submittedCart = new Map(cart);
   const submittedRevision = revision;
   return withAttemptLock(key, async () => {
     let { attempt, durable } = readBrowserAttempt(configuration, storage);
+    const uncertainAttempt = legacyAttempt || attempt?.phase === 'submitted' || Boolean(attempt?.checkout);
     if (attempt) repairUncertainStorage(configuration, storage, attempt);
     if (expectedRequestId === null && attempt) {
       const error = new Error("A previous checkout is available. Select Resume checkout to continue that request.");
@@ -489,6 +505,20 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       } catch { throw new Error("Browser checkout state is corrupt. Use receipt recovery."); }
     } else if (attempt?.verifier) {
       throw new Error("Browser checkout state is corrupt. Use receipt recovery.");
+    }
+    const emailKey = `${key}:${attempt?.payload.checkout_request_id ?? requestId}`;
+    const submittedEmail = checkoutEmails.get(emailKey) ?? email;
+    if (configuration.checkoutEmailRequired === true) {
+      if (typeof submittedEmail !== 'string' || !submittedEmail.trim()) {
+        const error = new Error('Email is required for checkout.');
+        error.checkoutEmailValidation = true;
+        throw error;
+      }
+      if (typeof email === 'string' && email.trim().toLowerCase() !== submittedEmail.trim().toLowerCase()) {
+        const error = new Error('Use the original email address to resume this checkout.');
+        error.checkoutEmailValidation = true;
+        throw error;
+      }
     }
     if (!attempt) {
       const verifierBytes = crypto.getRandomValues(new Uint8Array(32));
@@ -537,13 +567,53 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       }
     }
     let checkout = attempt.checkout;
-    if (!checkout) {
+    if (!checkout || configuration.checkoutEmailRequired === true) {
       if (attempt.recovery?.retryAt > Date.now()) {
         const error = new Error(checkoutRecoveryMessage(attempt.recovery));
         error.recovery = attempt.recovery;
         throw error;
       }
-      try { checkout = await startCheckout(configuration, attempt.payload, fetchImpl); } catch (error) {
+      let payload = attempt.payload;
+      if (configuration.checkoutEmailRequired === true) {
+        // Admission PII stays in memory, never in the persisted attempt or URL.
+        payload = {...payload, email: submittedEmail};
+      }
+      try {
+        const admitted = await startCheckout(configuration, payload, fetchImpl);
+        if (configuration.checkoutEmailRequired === true) checkoutEmails.set(emailKey, submittedEmail);
+        if (checkout && admitted.sessionId !== checkout.sessionId) throw new Error('Checkout identity changed. Use receipt recovery.');
+        checkout = admitted;
+      } catch (error) {
+        const admissionRefused = error.checkoutStatus === 400 && error.checkoutCode === 'email_admission';
+        if (admissionRefused) {
+          error.checkoutAttemptPreserved = uncertainAttempt;
+          error.code = 'email_admission';
+          error.preserve_attempt = uncertainAttempt;
+          error.attempt_state = uncertainAttempt ? 'unresolved' : 'not_submitted';
+          error.retryable = false;
+          if (uncertainAttempt) error.recovery = {code: 'email_admission', attempt_state: 'unresolved',
+            preserve_attempt: true, retryable: false};
+          error.message = checkoutRecoveryMessage({code: 'email_admission', preserve_attempt: uncertainAttempt});
+        }
+        if (admissionRefused && !attempt.checkout) checkoutEmails.delete(emailKey);
+        if (admissionRefused && !uncertainAttempt) {
+          try {
+            storage?.removeItem(key);
+            if (storage && storage.getItem(key) !== null) throw storageRecoveryError();
+            volatileAttempts.delete(key);
+          } catch {
+            error.checkoutAttemptPreserved = error.preserve_attempt = true;
+            error.attempt_state = 'unresolved';
+            error.storageRecoveryRequired = true;
+            error.recovery = {code: 'email_admission', attempt_state: 'unresolved', preserve_attempt: true, retryable: false};
+            attempt.recovery = error.recovery;
+            uncertainStorageAttempts.add(attempt);
+            error.message += ' Browser state could not be cleared. Restore browser storage access and retry.';
+          }
+          throw error;
+        }
+        if (configuration.checkoutEmailRequired === true && !uncertainAttempt && !admissionRefused &&
+            !(error.checkoutStatus >= 400 && error.checkoutStatus < 500)) checkoutEmails.set(emailKey, submittedEmail);
         recoveryWaits.delete(attempt);
         attempt.recovery = error.recovery ?? conservativeRecovery();
         error.recovery = attempt.recovery;
@@ -707,7 +777,9 @@ export async function loadCatalogue(configuration, fetchImpl = fetch) {
   if (!configuration.apiBaseUrl) throw new Error("Storefront configuration has no catalogue source.");
   const response = await fetchImpl(`${configuration.apiBaseUrl}/catalogue`);
   if (!response.ok) throw new Error("Catalogue could not be loaded.");
-  return response.json();
+  const catalogue = await response.json();
+  if (catalogue.checkout_email_required === true) configuration.checkoutEmailRequired = true;
+  return catalogue;
 }
 
 function validSessionId(value) {
@@ -825,6 +897,15 @@ async function boot() {
   }
   let storage = browserStorage();
   const restored = loadPersistedCart(storage, catalogue);
+  let emailInput;
+  if (configuration.checkoutEmailRequired === true) {
+    const label = document.createElement('label');
+    label.className = 'checkout-email field'; label.textContent = 'Email address';
+    emailInput = document.createElement('input');
+    emailInput.type = 'email'; emailInput.name = 'email'; emailInput.autocomplete = 'email';
+    emailInput.required = true;
+    label.append(emailInput); checkoutButton.before(label);
+  }
   const cart = restored.cart;
   let revision = restored.revision;
   const returning = returnDetails(window.location);
@@ -936,6 +1017,7 @@ async function boot() {
   if (configuration.checkoutEnabled) {
     checkoutButton.addEventListener("click", async () => {
       if (checkoutLocked || checkoutButton.disabled) return;
+      if (emailInput && !emailInput.reportValidity()) return;
       const resumeRequestId = pendingRequestId ?? null;
       checkoutLocked = true;
       renderCart();
@@ -952,6 +1034,7 @@ async function boot() {
           requestId: expectedRequestId ?? checkoutRequestId(),
           expectedRequestId,
           reviewInvitationOptIn: configuration.reviewInvitationsEnabled ? reviewInvitationOptIn?.checked === true : undefined,
+          email: emailInput?.value,
           storage,
           receiptOnly,
         });
@@ -970,7 +1053,7 @@ async function boot() {
         }
         checkoutLocked = false;
         renderCart();
-        status.textContent = checkoutError.storageRecoveryRequired || checkoutError.receiptRecoveryRequired
+        status.textContent = checkoutError.storageRecoveryRequired || checkoutError.receiptRecoveryRequired || checkoutError.checkoutEmailValidation || checkoutError.checkoutCode === 'email_admission'
           ? checkoutError.message : attemptPending ? recoveryMessage() : "Checkout is currently unavailable.";
       }
     });

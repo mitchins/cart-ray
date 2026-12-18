@@ -17,7 +17,15 @@ from .canonical import (
     request_fingerprint,
 )
 from .catalogue import Catalogue
-from .errors import CheckoutInProgress, CheckoutRecoveryRequired, CheckoutValidationError, SettlementInconsistency
+from .checkout_email_policy import CheckoutEmailPolicy, email, validate_admission
+from .errors import (
+    CheckoutEmailAdmissionError,
+    CheckoutInProgress,
+    CheckoutRecoveryRequired,
+    CheckoutValidationError,
+    IdempotencyConflict,
+    SettlementInconsistency,
+)
 from .gateway import PaymentGateway
 from .invoice_policy import InvoicePolicy
 from .models import (
@@ -51,6 +59,7 @@ class CheckoutService:
     invoice_policy: InvoicePolicy | None = None
     invoice_preflight: Callable[[InvoicePolicy, tuple[tuple[str, int], ...]], Awaitable[None]] | None = None
     catalogue_loader: Callable[[], Awaitable[Catalogue]] | None = None
+    email_policy: CheckoutEmailPolicy | None = None
 
     async def _load_catalogue(self):
         if self.catalogue is None:
@@ -65,6 +74,8 @@ class CheckoutService:
         self._validate_invoice_policy()
 
     def _validate_invoice_policy(self) -> None:
+        if self.email_policy is not None and not isinstance(self.email_policy, CheckoutEmailPolicy):
+            raise RuntimeError("invalid checkout email policy")
         if type(self.invoice_creation_enabled) is not bool:
             raise CheckoutValidationError("invoice_creation_enabled must be a bool")
         if self.invoice_policy is not None and not isinstance(self.invoice_policy, InvoicePolicy):
@@ -79,6 +90,9 @@ class CheckoutService:
         success_url = checkout_success_url(self.success_url)
         requested_items = canonical_items(request.items)
         fingerprint = request_fingerprint(request.manifest_version, requested_items)
+        admission = await self._admit_email(request)
+        if admission is not None:
+            fingerprint = "sha256:" + sha256((fingerprint + "\n" + admission).encode()).hexdigest()
         if self.review_invitations_enabled:
             version = request.review_invitation_wording_version
             fingerprint = (
@@ -97,6 +111,7 @@ class CheckoutService:
         if new_order:
             await self._load_catalogue()
             order = self._reconstruct_order(request, requested_items, fingerprint)
+            order = replace(order, email_admission_json=admission)
             if order.invoice_policy_json is not None and self.invoice_preflight is not None:
                 await self.invoice_preflight(InvoicePolicy.from_json(order.invoice_policy_json),
                     tuple((item.stripe_price_id, item.quantity) for item in order.items))
@@ -108,6 +123,7 @@ class CheckoutService:
             cancel_url=self.cancel_url,
             invoice_creation_enabled=order.invoice_creation_enabled,
             invoice_policy_json=order.invoice_policy_json,
+            email_admission_json=order.email_admission_json,
             metadata=projection_metadata(
                 order_id=order.order_id,
                 catalogue_version=order.manifest_version,
@@ -119,12 +135,12 @@ class CheckoutService:
             if self.environment != "test":
                 raise CheckoutValidationError("checkout recovery is TEST only")
             # All local preparation precedes the durable transport boundary.
-            preparation = self.gateway.prepare_create(spec)
-            preparation["environment"] = self.environment
-            preparation["order_facts"] = {"currency": order.currency, "lines": [
-                (item.stripe_price_id, item.quantity, item.unit_amount_minor, order.currency) for item in order.items]}
-            prepared = PreparedAttempt.prepare(preparation)
-            start = await self.store.start_or_load(order, nonce=nonce, prepared_attempt=prepared)
+            if admission is not None:
+                marker = self.gateway.prepare_customer(order.order_id, admission)
+                start = await self.store.start_or_load(order, nonce=nonce, customer_preparation=marker)
+            else:
+                prepared = self._prepare_session(order, spec)
+                start = await self.store.start_or_load(order, nonce=nonce, prepared_attempt=prepared)
             if start.order_id != order.order_id:
                 order = await self.store.load_order(start.order_id)
                 new_order = False
@@ -137,6 +153,10 @@ class CheckoutService:
             return await self._persisted_redirect(order.order_id, fingerprint, request.browser_challenge)
         ledger = AttemptLedger(self.store, clock=time.time)
         attempt = await ledger.load(order.order_id)
+        if attempt is None and order.email_admission_json is not None:
+            marker = await ledger._read("SELECT * FROM checkout_customer_preparations WHERE order_id=?", order.order_id)
+            if marker is not None:
+                attempt = await self._prepare_customer_session(ledger, order, spec, marker)
         if attempt is None or attempt["phase"] == "submission_unknown":
             raise CheckoutRecoveryRequired("checkout_outcome_unresolved", "submission_unknown")
         if attempt["phase"] == "not_submitted":
@@ -152,6 +172,15 @@ class CheckoutService:
                 if not new_order and order.invoice_policy_json is not None and self.invoice_preflight is not None:
                     await self.invoice_preflight(InvoicePolicy.from_json(order.invoice_policy_json), spec.line_items)
                 self._authorize_creation(order)
+                if order.email_admission_json is not None:
+                    marker = await ledger.customer_preparation(order)
+                    bound = await ledger.customer_binding(order.order_id)
+                    if bound is None or bound != spec.customer_id:
+                        raise SettlementInconsistency("Session lost its Customer binding")
+                    await self.gateway.resolve_customer(order, marker, bound)
+            except SettlementInconsistency as error:
+                await self._cleanup(ledger, owned)
+                raise CheckoutRecoveryRequired("checkout_binding_conflict", "prepared") from error
             except CheckoutValidationError as error:
                 await self._cleanup(ledger, owned)
                 raise CheckoutRecoveryRequired("checkout_authorization_blocked", "prepared") from error
@@ -229,12 +258,90 @@ class CheckoutService:
             return False
 
     def _authorize_creation(self, order):
+        self._authorize_admission(order)
         for item in order.items:
             product = self.catalogue.product(item.product_key)
             if (item.quantity > product.source.max_quantity or item.stripe_price_id != product.price.stripe_price_id
                     or item.unit_amount_minor != product.price.amount_minor
                     or order.currency != product.price.currency):
                 raise CheckoutValidationError("recorded commercial terms are no longer authorized")
+
+    async def _admit_email(self, request):
+        prior = await AttemptLedger(self.store)._read(
+            "SELECT email_admission_json FROM orders WHERE checkout_request_id=?", request.checkout_request_id)
+        try:
+            frozen = prior["email_admission_json"] if prior else None
+            if frozen is not None:
+                validate_admission(frozen)
+                admitted = json.loads(frozen)["email"]
+                if self.email_policy is not None:
+                    self.email_policy.admit(admitted)
+                if request.email is not None:
+                    claimed = email(request.email.strip() if isinstance(request.email, str) else request.email)
+                    if claimed != admitted:
+                        raise CheckoutValidationError("checkout admitted email changed")
+                return frozen
+            current = self.email_policy.admit(request.email) if self.email_policy is not None else None
+            if prior and current is not None:
+                raise CheckoutValidationError("existing checkout has no frozen admission")
+            return current
+        except CheckoutValidationError as error:
+            if prior is not None:
+                raise IdempotencyConflict("existing checkout requires admission recovery") from error
+            raise CheckoutEmailAdmissionError(str(error)) from error
+
+    def _authorize_admission(self, order):
+        if order.email_admission_json is not None:
+            validate_admission(order.email_admission_json)
+            if self.email_policy is not None:
+                self.email_policy.admit(json.loads(order.email_admission_json)["email"])
+        elif self.email_policy is not None:
+            raise CheckoutValidationError("existing checkout has no frozen admission")
+
+    def _prepare_session(self, order, spec):
+        preparation = self.gateway.prepare_create(spec)
+        preparation["environment"] = self.environment
+        preparation["order_facts"] = {"currency": order.currency, "lines": [
+            (item.stripe_price_id, item.quantity, item.unit_amount_minor, order.currency) for item in order.items]}
+        return PreparedAttempt.prepare(preparation)
+
+    async def _prepare_customer_session(self, ledger, order, spec, marker):
+        try:
+            await ledger.customer_preparation(order)
+            winner = await ledger.load(order.order_id)
+            if winner is not None:
+                return winner
+            shell = await ledger._read("SELECT * FROM checkout_sessions WHERE order_id=?", order.order_id)
+            if (shell is None or shell["state"] != "creating" or shell["external_session_id"] is not None
+                    or shell["redirect_url"] is not None or shell["settlement_state"] != "pending"):
+                raise SettlementInconsistency("Customer preparation cannot adopt a historical Session")
+            await self._load_catalogue()
+            self._authorize_creation(order)
+            lines = tuple((item.stripe_price_id, item.quantity) for item in order.items)
+            if order.invoice_policy_json is not None and self.invoice_preflight is not None:
+                await self.invoice_preflight(InvoicePolicy.from_json(order.invoice_policy_json), lines)
+            bound = await ledger.customer_binding(order.order_id)
+            self._authorize_creation(order)
+            customer_id = await self.gateway.resolve_customer(order, marker, bound)
+            await ledger.bind_customer(order, customer_id)
+            self._authorize_creation(order)
+            shell = await ledger._read("SELECT projection_nonce FROM checkout_sessions WHERE order_id=?",
+                                       order.order_id)
+            spec = replace(spec, order_id=order.order_id, customer_id=customer_id,
+                line_items=lines, invoice_creation_enabled=order.invoice_creation_enabled,
+                invoice_policy_json=order.invoice_policy_json, email_admission_json=order.email_admission_json,
+                metadata=projection_metadata(
+                order_id=order.order_id, catalogue_version=order.manifest_version,
+                items=tuple(CanonicalItem(item.product_key, item.quantity) for item in order.items),
+                nonce=shell["projection_nonce"]))
+            prepared = self._prepare_session(order, spec)
+            return await ledger.prepare_customer_session(order, prepared, now=int(time.time()))
+        except CheckoutValidationError as error:
+            raise CheckoutRecoveryRequired("checkout_authorization_blocked", "prepared") from error
+        except (SettlementInconsistency, ValueError, TypeError, KeyError) as error:
+            raise CheckoutRecoveryRequired("checkout_binding_conflict", "prepared") from error
+        except Exception as error:
+            raise CheckoutRecoveryRequired("checkout_retryable_pre_submission", "prepared", True, 2) from error
 
     async def _context(self, order_id):
         return await AttemptLedger(self.store)._read(
