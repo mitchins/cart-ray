@@ -7,9 +7,9 @@ import pytest
 from cartray.canonical import CanonicalItem, parse_projection_items
 from cartray.catalogue import Catalogue
 from cartray.checkout import checkout_success_url
-from cartray.errors import CheckoutValidationError, IdempotencyConflict
+from cartray.errors import CheckoutRecoveryRequired, CheckoutValidationError, IdempotencyConflict
 from cartray.models import CheckoutRequest
-from cartray.stripe import CheckoutMetadataSealer, StripeApiClient, StripeApiError, StripeCheckoutGateway
+from cartray.stripe import CheckoutMetadataSealer, StripeApiClient, StripeCheckoutGateway
 
 
 def valid_request(catalogue, request_id: str = "request-1"):
@@ -178,12 +178,18 @@ def test_failed_session_metadata_update_does_not_attach_redirect(checkout_servic
         async def sign(self, _payload):
             return bytes(64)
 
+        async def verify(self, _payload, signature):
+            return signature == bytes(64)
+
+    from cartray.stripe import CheckoutMetadataVerifier
+
     service.gateway = StripeCheckoutGateway(
         StripeApiClient("rk_test_fixture", FailingMetadataTransport()),
         CheckoutMetadataSealer("test", "test-key-1", Signature()),
+        CheckoutMetadataVerifier("test", {"test-key-1": Signature()}),
     )
 
-    with pytest.raises(StripeApiError, match="failed"):
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_resume_pending"):
         checkout(
             service,
             CheckoutRequest("unsealed-checkout", service.catalogue.version, (CanonicalItem("TEST-FREE", 1),)),
@@ -192,7 +198,7 @@ def test_failed_session_metadata_update_does_not_attach_redirect(checkout_servic
     session = service.store.connection.execute(
         "SELECT state, external_session_id, redirect_url FROM checkout_sessions"
     ).fetchone()
-    assert tuple(session) == ("creating", None, None)
+    assert tuple(session) == ("session_created", "cs_test_unsealed", None)
     assert service.store.connection.execute(
         "SELECT COUNT(*) FROM outbox WHERE event_type = 'CheckoutRedirectIssued'"
     ).fetchone()[0] == 0
@@ -250,11 +256,10 @@ def test_expired_creation_lease_reuses_the_persisted_immutable_order(checkout_se
     asyncio.run(service.store.start_or_load(abandoned, nonce="original-nonce", now=0))
     service.catalogue = Catalogue("sha256:changed-catalogue", {})
 
-    redirect = checkout(service, request)
-    spec = gateway.requests[0]
-    assert redirect.session_id == "cr_test_000001"
-    assert spec.order_id == abandoned.order_id
-    assert spec.metadata["cr_nonce"] == "original-nonce"
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+        checkout(service, request)
+    assert gateway.requests == []
+    assert asyncio.run(service.store.load_order(abandoned.order_id)) == abandoned
 
 
 def test_browser_payload_cannot_carry_financial_or_fulfilment_facts(checkout_service):

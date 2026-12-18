@@ -18,12 +18,14 @@ from cartray.checkout import CheckoutService
 from cartray.compiled_catalogue import COMPILED_CATALOGUE
 from cartray.errors import (
     CheckoutInProgress,
+    CheckoutProviderPolicyRejected,
+    CheckoutRecoveryRequired,
     CheckoutValidationError,
     IdempotencyConflict,
     SettlementInconsistency,
     WebhookValidationError,
 )
-from cartray.models import CheckoutRequest
+from cartray.models import CheckoutRecoveryStatus, CheckoutRequest
 from cartray.order_access import (
     exchange_browser_proof,
     issue_order_access,
@@ -367,27 +369,61 @@ def create_app(
         except CorsRejected:
             return Response({"error": "origin not allowed"}, status=403)
         except RuntimeError:
-            return Response({"error": "checkout unavailable"}, status=503)
+            return Response({"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                "preserve_attempt": True, "retryable": False}, status=503, headers={"Cache-Control": "no-store"})
         try:
             checkout_allowed = await _checkout_rate_limit(request)
         except Exception:
-            return Response({"error": "checkout unavailable"}, status=503, headers=cors.response_headers())
+            return Response({"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                "preserve_attempt": True, "retryable": False}, status=503,
+                headers={**cors.response_headers(), "Cache-Control": "no-store"})
         if not checkout_allowed:
             return Response({"error": "checkout rate limit exceeded"}, status=429, headers=cors.response_headers())
         try:
             request_data = await _checkout_payload(request)
         except CheckoutValidationError as error:
-            return Response({"error": str(error)}, status=400, headers=cors.response_headers())
+            return Response({"error": str(error), "code": "checkout_invalid_request", "attempt_state": "unresolved",
+                "preserve_attempt": True, "retryable": False}, status=400,
+                headers={**cors.response_headers(), "Cache-Control": "no-store"})
         try:
             redirect = await (await service_factory(request.env)).checkout(request_data)
+        except CheckoutProviderPolicyRejected:
+            return Response({"code": "checkout_authorization_blocked", "attempt_state": "unresolved",
+                "error": "Checkout is unavailable because the invoice policy requires attention.",
+                "preserve_attempt": True, "retryable": False}, status=503,
+                headers={**cors.response_headers(), "Cache-Control": "no-store"})
         except CheckoutValidationError as error:
-            return Response({"error": str(error)}, status=400, headers=cors.response_headers())
+            return Response({"error": str(error), "code": "checkout_invalid_request", "attempt_state": "unresolved",
+                "preserve_attempt": True, "retryable": False}, status=400,
+                headers={**cors.response_headers(), "Cache-Control": "no-store"})
         except IdempotencyConflict:
-            return Response({"error": "idempotency conflict"}, status=409, headers=cors.response_headers())
+            return Response({"error": "idempotency conflict", "code": "idempotency_conflict",
+                "attempt_state": "unresolved", "preserve_attempt": True, "retryable": False},
+                status=409, headers={**cors.response_headers(), "Cache-Control": "no-store"})
+        except CheckoutRecoveryRequired as error:
+            body = {"code": error.code, "attempt_state": error.attempt_state,
+                    "preserve_attempt": True, "retryable": error.retryable}
+            headers = {**cors.response_headers(), "Cache-Control": "no-store"}
+            if error.retry_after_seconds is not None:
+                body["retry_after_seconds"] = error.retry_after_seconds
+                headers["Retry-After"] = str(error.retry_after_seconds)
+                headers["Access-Control-Expose-Headers"] = "Retry-After"
+            return Response(body, status=503 if error.code == "checkout_retryable_pre_submission" else 409,
+                            headers=headers)
         except CheckoutInProgress:
-            return Response({"error": "checkout in progress"}, status=409, headers=cors.response_headers())
+            return Response({"code": "checkout_busy", "attempt_state": "prepared", "preserve_attempt": True,
+                "retryable": True, "retry_after_seconds": 2}, status=409,
+                headers={**cors.response_headers(), "Cache-Control": "no-store", "Retry-After": "2",
+                         "Access-Control-Expose-Headers": "Retry-After"})
         except Exception:
-            return Response({"error": "checkout unavailable"}, status=503, headers=cors.response_headers())
+            return Response({"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                "preserve_attempt": True, "retryable": False}, status=503,
+                headers={**cors.response_headers(), "Cache-Control": "no-store"})
+        if isinstance(redirect, CheckoutRecoveryStatus):
+            return Response({"state": redirect.state, "session_id": redirect.session_id,
+                **({"browser_proof": redirect.browser_proof} if redirect.browser_proof else {}),
+                **({"receipt": redirect.receipt} if redirect.receipt else {})}, status=200,
+                headers={**cors.response_headers(), "Cache-Control": "no-store"})
         return Response(
             {"checkout_url": redirect.url, "session_id": redirect.session_id,
              **({"browser_proof": redirect.browser_proof} if redirect.browser_proof else {})},
@@ -482,24 +518,27 @@ async def checkout_service_from_environment(env) -> CheckoutService:
     success_url = _https_url(_required_env(env, "CARTRAY_SUCCESS_URL"), "CARTRAY_SUCCESS_URL")
     cancel_url = _https_url(_required_env(env, "CARTRAY_CANCEL_URL"), "CARTRAY_CANCEL_URL")
     client = _stripe_client(env)
-    catalogue = await build_runtime_catalogue(COMPILED_CATALOGUE, StripePriceResolver(client))
+    async def catalogue_loader():
+        return await build_runtime_catalogue(COMPILED_CATALOGUE, StripePriceResolver(client))
 
     async def invoice_preflight(policy, line_items):
         try:
             await policy.verify_provider(client, line_items)
         except CheckoutValidationError as error:
-            raise RuntimeError("invoice provider policy unavailable") from error
+            raise CheckoutProviderPolicyRejected("invoice provider policy unavailable") from error
     signer = WorkersEd25519Signer(_required_env(env, "CARTRAY_SIGNING_PRIVATE_KEY_PKCS8_B64"))
     gateway = StripeCheckoutGateway(
         client,
         CheckoutMetadataSealer(environment, _required_env(env, "CARTRAY_SIGNING_KEY_ID"), signer),
+        CheckoutMetadataVerifier(environment, _projection_verifiers(env)),
+        getattr(env, "CARTRAY_CHECKOUT_ORIGIN", "https://checkout.stripe.com"),
     )
     try:
         store_subject = order_reviews.StoreReviewSubject.parse(getattr(env, "CARTRAY_STORE_REVIEW_SUBJECT", None))
     except (ValueError, TypeError):
         store_subject = None  # Optional Reviews configuration must not block checkout.
     return CheckoutService(
-        catalogue,
+        None,
         D1OrderStore(env.DB),
         gateway,
         success_url,
@@ -512,7 +551,8 @@ async def checkout_service_from_environment(env) -> CheckoutService:
         merchant_id=getattr(env, "CARTRAY_MERCHANT_ID", None),
         environment=environment,
         invoice_policy=invoice_policy,
-        invoice_preflight=invoice_preflight if invoice_policy is not None else None,
+        invoice_preflight=invoice_preflight,
+        catalogue_loader=catalogue_loader,
     )
 
 

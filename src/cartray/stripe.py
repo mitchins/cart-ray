@@ -12,6 +12,7 @@ from .canonical import MAX_METADATA_CHUNKS, CanonicalItem, build_item_chunks, pa
 from .errors import CatalogueValidationError, CheckoutValidationError
 from .invoice_policy import InvoicePolicy
 from .models import CheckoutRedirect, CheckoutSpec, ResolvedPrice
+from .stripe_recovery import StripeRecoveryMixin
 
 
 class StripeApiError(RuntimeError):
@@ -272,10 +273,11 @@ class StripeCheckoutSession:
 class StripeCheckoutSessionRetriever:
     client: StripeApiClient
 
-    async def retrieve(self, session_id: str) -> StripeCheckoutSession:
+    async def retrieve(self, session_id: str, *, session_payload=None) -> StripeCheckoutSession:
         if not _STRIPE_SESSION_ID_RE.fullmatch(session_id):
             raise StripeApiError("Stripe webhook identified an invalid Checkout Session ID")
-        session = await self.client.get(f"/v1/checkout/sessions/{session_id}", {})
+        session = (await self.client.get(f"/v1/checkout/sessions/{session_id}", {})
+                   if session_payload is None else session_payload)
         if session.get("id") != session_id:
             raise StripeApiError("Stripe returned a different Checkout Session")
         line_items = await self._line_items(session_id)
@@ -329,6 +331,13 @@ class StripeCheckoutSessionRetriever:
             has_more = page.get("has_more")
             if not isinstance(raw_items, list) or not isinstance(has_more, bool) or not raw_items:
                 raise StripeApiError("Stripe Checkout Session line items are invalid")
+            for item in raw_items:
+                if isinstance(item, dict) and isinstance(item.get("price"), str):
+                    price_id = item["price"]
+                    price = await self.client.get(f"/v1/prices/{price_id}", {})
+                    if price.get("id") != price_id:
+                        raise StripeApiError("Stripe returned a different line item Price")
+                    item["price"] = price
             page_items = tuple(_line_item(item) for item in raw_items)
             page_line_item_ids = {item.line_item_id for item in page_items}
             if len(page_line_item_ids) != len(page_items) or page_line_item_ids & line_item_ids:
@@ -382,9 +391,11 @@ def _line_item(payload: object) -> StripeLineItem:
 
 
 @dataclass(frozen=True)
-class StripeCheckoutGateway:
+class StripeCheckoutGateway(StripeRecoveryMixin):
     client: StripeApiClient
     sealer: CheckoutMetadataSealer
+    projection_verifier: CheckoutMetadataVerifier | None = None
+    checkout_origin: str = "https://checkout.stripe.com"
 
     async def create_checkout(self, spec: CheckoutSpec) -> CheckoutRedirect:
         session = await self.client.post(

@@ -27,6 +27,8 @@ jobs:
       - run: uv sync --all-groups
       - run: uv run ruff check .
       - run: uv run pytest
+      - name: Test EP UAT checkout response contract
+        run: node --test tests/ep_uat_browser.test.mjs
       - name: Test GEL compiler and connected adapter
         run: |
           python3 -m unittest discover -s examples/gel-theme-pack/tests -p 'test_*.py'

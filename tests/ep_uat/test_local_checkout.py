@@ -15,6 +15,89 @@ spec.loader.exec_module(module)
 sys.path.pop(0)
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("state", [None, "pending", "confirmed", "expired"])
+def test_checkout_http_entrypoints_preserve_typed_outcomes(native, state):
+    import io
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from cartray.models import CheckoutRecoveryStatus, CheckoutRedirect
+
+    receipt = {"currency": "aud", "items": [{"product_key": "EP-UAT-171", "quantity": 1, "unit_amount_minor": 100}]}
+    result = (CheckoutRecoveryStatus(state, "cs_test_1", receipt=receipt if state == "confirmed" else None)
+              if state else CheckoutRedirect("cs_test_1", "https://checkout.stripe.com/test"))
+
+    class Checkout:
+        async def checkout(self, request):
+            return result
+
+    lane = object.__new__(module.TestLane)
+    lane.connection = sqlite3.connect(":memory:")
+    lane.connection.row_factory = sqlite3.Row
+    lane.connection.executescript("""
+        CREATE TABLE uat_checkout_owner(request_id TEXT PRIMARY KEY, token_hash TEXT);
+        CREATE TABLE uat_order_owner(order_id TEXT PRIMARY KEY, token_hash TEXT);
+        CREATE TABLE checkout_sessions(order_id TEXT, external_session_id TEXT);
+        INSERT INTO checkout_sessions VALUES ('order', 'cs_test_1');
+    """)
+    lane.mapping = {"171": {"cartray_product_key": "EP-UAT-171"}}
+    lane.reverse = {"EP-UAT-171": {"source_id": 171}}
+    lane.catalogue = SimpleNamespace(version="verified-v1")
+    lane.checkout = lane.native_checkout = Checkout()
+    lane.port = 8000
+    lane.lock = threading.Lock()
+    lane.browser = lambda token: "owner"
+    payload = ({"checkout_request_id": "request-1234567890", "manifest_version": "verified-v1",
+                "items": [{"product_key": "EP-UAT-171", "quantity": 1}]} if native else
+               {"request_id": "request-1234567890", "items": [{"source_id": 171, "quantity": 1}]})
+    handler = object.__new__(module.Handler)
+    handler.lane = lane
+    handler.path = "/checkout" if native else "/__uat/checkout"
+    raw = json.dumps(payload).encode()
+    handler.headers = {"Origin": "http://localhost:8000", "Content-Length": str(len(raw))}
+    handler.rfile = io.BytesIO(raw)
+    replies = []
+    handler.json_response = lambda status, body: replies.append((status, body))
+    handler.do_POST()
+    expected = {"session_id": "cs_test_1"}
+    if state:
+        expected["state"] = state
+        if state == "confirmed":
+            expected["receipt"] = receipt
+    else:
+        expected["checkout_url" if native else "url"] = "https://checkout.stripe.com/test"
+    assert replies == [(201 if native and state is None else 200, expected)]
+    owner = lane.connection.execute("SELECT token_hash FROM uat_order_owner WHERE order_id='order'").fetchone()
+    assert owner[0] == "owner"
+
+
+def test_local_gateway_has_recovery_verifier_and_rejects_missing_configuration_before_writes(fixture_catalogue):
+    import asyncio
+    from types import SimpleNamespace
+
+    from cartray.canonical import CanonicalItem
+    from cartray.checkout import CheckoutService
+    from cartray.models import CheckoutRequest
+    from cartray.store import SqliteOrderStore
+    from cartray.stripe import StripeCheckoutGateway
+
+    lane = object.__new__(module.TestLane)
+    lane.crypto = object()
+    lane.client = SimpleNamespace(secret_key="rk_test_synthetic")
+    gateway = lane._checkout_gateway()
+    assert gateway.projection_verifier is not None
+    assert gateway.projection_verifier.verifiers["ep-uat-local"] is lane.crypto
+    store = SqliteOrderStore.in_memory()
+    unconfigured = StripeCheckoutGateway(lane.client, gateway.sealer)
+    request = CheckoutRequest("missing-verifier", fixture_catalogue.version, (CanonicalItem("TEST-TEMPLATE", 1),))
+    with pytest.raises(RuntimeError, match="verification is not configured"):
+        asyncio.run(CheckoutService(fixture_catalogue, store, unconfigured).checkout(request))
+    assert store.connection.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
+    assert store.connection.execute("SELECT count(*) FROM checkout_creation_attempts").fetchone()[0] == 0
+
+
 def test_confirmation_scoped_to_current_owned_request():
     lane = object.__new__(module.TestLane)
     lane.connection = sqlite3.connect(":memory:")

@@ -12,7 +12,7 @@ from kinglet import MockD1Database
 
 from cartray.canonical import CanonicalItem
 from cartray.checkout import CheckoutService
-from cartray.errors import CheckoutInProgress, CheckoutValidationError
+from cartray.errors import CheckoutRecoveryRequired, CheckoutValidationError
 from cartray.gateway import FakePaymentGateway
 from cartray.models import CheckoutRequest
 from cartray.store import D1OrderStore, SqliteOrderStore
@@ -82,44 +82,21 @@ def test_lost_response_retry_binds_policy_key_nonce_and_form(backend, fixture_ca
     gateway = RecordingGateway(fail_once=True)
     service = service_for(fixture_catalogue, backend, gateway, original)
     request = request_for(fixture_catalogue)
-    with pytest.raises(OSError, match="response was lost"):
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
         run(service.checkout(request))
     first = gateway.requests[0]
-    row = backend.conn.execute(
-        "SELECT invoice_creation_enabled, projection_nonce, lease_expires_at, creation_attempt "
-        "FROM orders JOIN checkout_sessions USING(order_id)"
-    ).fetchone()
-    assert tuple(row) == (int(original), first.metadata["cr_nonce"], 160, 1)
     loaded = run(backend.store.load_order(first.order_id))
     assert loaded.invoice_creation_enabled is original
-    found = run(backend.store.find_order_by_request(request.checkout_request_id, loaded.request_fingerprint))
-    assert found == loaded
     changed = replace(service, invoice_creation_enabled=not original)
-    backend.clock[0] = 159
-    before = backend.conn.total_changes
-    with pytest.raises(CheckoutInProgress):
-        run(changed.checkout(request))
-    assert backend.conn.total_changes == before
-    assert len(gateway.requests) == 1
-    backend.clock[0] = 160
-    redirect = run(changed.checkout(request))
-    assert gateway.requests == [first, first]
-    assert gateway.forms[1] == gateway.forms[0]
-    assert first.idempotency_key == f"cartray-checkout-v1:{first.order_id}"
+    for now in (159, 160, 1000):
+        backend.clock[0] = now
+        with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+            run(changed.checkout(request))
+    assert gateway.requests == [first]
+    assert first.idempotency_key.startswith("cartray-checkout-v2:")
     assert_policy(first, original)
-    assert redirect == gateway.redirects[first.idempotency_key]
-    assert backend.conn.execute("SELECT creation_attempt FROM checkout_sessions").fetchone()[0] == 2
-    assert run(changed.checkout(request)) == redirect
-    assert len(gateway.requests) == 2
-
-    run(changed.checkout(replace(request, checkout_request_id="new-policy")))
-    fresh = gateway.requests[-1]
-    assert fresh.order_id != first.order_id
-    assert fresh.idempotency_key != first.idempotency_key
-    assert fresh.metadata["cr_nonce"] != first.metadata["cr_nonce"]
-    assert_policy(fresh, not original)
-    assert run(backend.store.load_order(fresh.order_id)).invoice_creation_enabled is not original
-    assert backend.conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 2
+    assert run(backend.store.load_order(first.order_id)) == loaded
+    assert backend.conn.execute("SELECT creation_attempt FROM checkout_sessions").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("original", [False, True])
@@ -206,17 +183,13 @@ def test_different_id_insert_race_reloads_winner_policy(backend, fixture_catalog
             return None if finds == 1 else await find(*args)
 
         monkeypatch.setattr(backend.store, "find_order_by_request", miss_once)
-    run(loser_service.checkout(request))
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+        run(loser_service.checkout(request))
     assert len(candidates) == 1
     assert candidates[0].order_id != winner.order_id
     assert candidates[0].invoice_creation_enabled is not winner_policy
     assert winner.order_id in loads
-    assert len(gateway.requests) == 1
-    spec = gateway.requests[0]
-    assert spec.order_id == winner.order_id
-    assert spec.idempotency_key == f"cartray-checkout-v1:{winner.order_id}"
-    assert spec.metadata["cr_nonce"] == "winner-nonce"
-    assert_policy(spec, winner_policy)
+    assert gateway.requests == []
     assert backend.conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
     assert backend.conn.execute("SELECT invoice_creation_enabled FROM orders").fetchone()[0] == int(winner_policy)
 
@@ -306,22 +279,22 @@ def test_0011_orders_migrate_off_under_enabled_service(fixture_catalogue, kind, 
     if kind != "sqlite-auto-upgrade":
         conn.executescript((MIGRATIONS / "0012_checkout_invoice_policy.sql").read_text())
         conn.executescript((MIGRATIONS / "0013_checkout_invoice_snapshot.sql").read_text())
+        conn.executescript((MIGRATIONS / "0014_checkout_creation_attempts.sql").read_text())
     store = D1OrderStore(db) if kind == "d1" else SqliteOrderStore(conn)
     gateway = RecordingGateway()
     service = CheckoutService(fixture_catalogue, store, gateway, invoice_creation_enabled=True)
     assert run(store.load_order(order.order_id)).invoice_creation_enabled is False
     assert run(store.load_order(order.order_id)).invoice_policy_json is None
-    redirect = run(service.checkout(request))
-    assert run(service.checkout(request)) == redirect
     if completed:
+        redirect = run(service.checkout(request))
+        assert run(service.checkout(request)) == redirect
         assert redirect.session_id == "cs_legacy"
         assert redirect.url == "https://checkout.invalid/legacy"
         assert gateway.requests == []
     else:
-        assert len(gateway.requests) == 1
-        assert_policy(gateway.requests[0], False)
-        assert gateway.requests[0].metadata["cr_nonce"] == "legacy-nonce"
-        assert gateway.requests[0].idempotency_key == f"cartray-checkout-v1:{order.order_id}"
+        with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+            run(service.checkout(request))
+        assert gateway.requests == []
     assert conn.execute("SELECT invoice_creation_enabled FROM orders").fetchone()[0] == 0
     assert conn.execute("SELECT invoice_policy_json FROM orders").fetchone()[0] is None
     conn.close()
@@ -333,20 +306,16 @@ def test_sqlite_reopen_preserves_policy_and_is_idempotent(tmp_path, fixture_cata
     gateway = RecordingGateway(fail_once=True)
     store = SqliteOrderStore(sqlite3.connect(path))
     request = request_for(fixture_catalogue)
-    with pytest.raises(OSError, match="response was lost"):
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
         run(CheckoutService(fixture_catalogue, store, gateway, invoice_creation_enabled=original).checkout(request))
     first = gateway.requests[0]
-    store.connection.execute("UPDATE checkout_sessions SET lease_expires_at=0")
-    store.connection.commit()
     store.connection.close()
     for _ in range(2):
         store = SqliteOrderStore(sqlite3.connect(path))
         assert run(store.load_order(first.order_id)).invoice_creation_enabled is original
-        run(CheckoutService(fixture_catalogue, store, gateway,
-                            invoice_creation_enabled=not original).checkout(request))
+        with pytest.raises(CheckoutRecoveryRequired, match="checkout_outcome_unresolved"):
+            run(CheckoutService(fixture_catalogue, store, gateway,
+                               invoice_creation_enabled=not original).checkout(request))
         assert store.connection.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
-        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-            store.connection.execute("UPDATE orders SET invoice_creation_enabled=?", (int(not original),))
         store.connection.close()
-    assert gateway.requests == [first, first]
-    assert gateway.forms[0] == gateway.forms[1]
+    assert gateway.requests == [first]

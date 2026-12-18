@@ -30,6 +30,19 @@ class StripeReconciliationService:
     retriever: object
     projection_verifier: object
 
+    async def reconcile_known(self, order_id, session_id, *, now=None):
+        now = int(time.time()) if now is None else now
+        candidates = await self.store.claim_reconciliation_candidates(
+            now=now, stale_before=now, limit=1, lease_seconds=RECONCILIATION_LEASE_SECONDS,
+            target_order_id=order_id,
+        )
+        for candidate in candidates:
+            if candidate.session_id != session_id:
+                raise SettlementInconsistency("reconciliation binding mismatch")
+            outcome = await self._reconcile_candidate(candidate, now=now, strict=True)
+            if outcome == "failure":
+                raise SettlementInconsistency("known session reconciliation rejected")
+
     async def reconcile(self, *, now: int | None = None) -> ReconciliationRun:
         now = int(time.time()) if now is None else now
         candidates = await self.store.claim_reconciliation_candidates(
@@ -51,14 +64,22 @@ class StripeReconciliationService:
                 failures += 1
         return ReconciliationRun(len(candidates), confirmed, expired, deferred, failures)
 
-    async def _reconcile_candidate(self, candidate: ReconciliationCandidate, *, now: int) -> str:
+    async def _reconcile_candidate(self, candidate: ReconciliationCandidate, *, now: int, strict=False) -> str:
         try:
             session = await self.retriever.retrieve(candidate.session_id)
-        except StripeApiError:
+        except StripeApiError as error:
             await self._retry(candidate, now=now, outcome="transient_error", error="stripe_retrieval_failed")
+            if strict:
+                if isinstance(error, ProjectionSealError):
+                    raise SettlementInconsistency("untrusted reconciliation projection") from error
+                raise error
             return "failure"
-        except Exception:
+        except Exception as error:
             await self._retry(candidate, now=now, outcome="transient_error", error="stripe_retrieval_failed")
+            if strict:
+                if isinstance(error, ProjectionSealError):
+                    raise SettlementInconsistency("untrusted reconciliation projection") from error
+                raise error
             return "failure"
 
         try:
@@ -74,7 +95,7 @@ class StripeReconciliationService:
             if context.settlement_state != "pending":
                 return "deferred"
             StripeSettlementService._reconcile(context, session, projection_items)
-        except ProjectionSealError:
+        except ProjectionSealError as error:
             await self._retry(
                 candidate,
                 now=now,
@@ -82,8 +103,12 @@ class StripeReconciliationService:
                 error="projection_rejected",
                 session=session,
             )
+            if strict:
+                if isinstance(error, ProjectionSealError):
+                    raise SettlementInconsistency("untrusted reconciliation projection") from error
+                raise error
             return "failure"
-        except SettlementInconsistency:
+        except SettlementInconsistency as error:
             await self._retry(
                 candidate,
                 now=now,
@@ -91,8 +116,12 @@ class StripeReconciliationService:
                 error="reconciliation_rejected",
                 session=session,
             )
+            if strict:
+                if isinstance(error, ProjectionSealError):
+                    raise SettlementInconsistency("untrusted reconciliation projection") from error
+                raise error
             return "failure"
-        except Exception:
+        except Exception as error:
             await self._retry(
                 candidate,
                 now=now,
@@ -100,6 +129,10 @@ class StripeReconciliationService:
                 error="reconciliation_lookup_failed",
                 session=session,
             )
+            if strict:
+                if isinstance(error, ProjectionSealError):
+                    raise SettlementInconsistency("untrusted reconciliation projection") from error
+                raise error
             return "failure"
 
         if session.status == "open":

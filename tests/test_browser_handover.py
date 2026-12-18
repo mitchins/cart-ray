@@ -263,6 +263,12 @@ def test_invalid_optional_proof_configuration_preserves_redirect_and_retry(
                                      browser_access_key=KEY, merchant_id="merchant"), **configuration)
     request = CheckoutRequest("optional-proof", fixture_catalogue.version,
                               (CanonicalItem("TEST-TEMPLATE", 1),), browser_challenge=CHALLENGE)
+    if configuration.get("environment", "test") is None:
+        from cartray.errors import CheckoutValidationError
+        with pytest.raises(CheckoutValidationError, match="TEST only"):
+            run(service.checkout(request))
+        assert gateway.requests == []
+        return
     redirect = run(service.checkout(request))
     assert redirect.browser_proof is None
     assert run(service.checkout(request)) == redirect

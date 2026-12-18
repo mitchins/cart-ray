@@ -458,7 +458,7 @@ def test_d1_store_enforces_leases_and_recovers_expired_leases(fixture_catalogue,
     recovered = asyncio.run(service.store.start_or_load(order, nonce="second", now=110))
 
     assert first.owner is True
-    assert recovered.owner is True
+    assert recovered.owner is False
     assert recovered.order_id == first.order_id
     assert recovered.nonce == "first"
 
@@ -488,8 +488,9 @@ def test_d1_store_race_loser_rechecks_the_winner_lease(fixture_catalogue, d1_dat
     monkeypatch.setattr(store, "_checkout_start", hide_winner_once)
     contender = service._reconstruct_order(request)
 
-    with pytest.raises(CheckoutInProgress):
-        asyncio.run(store.start_or_load(contender, nonce="contender", now=101))
+    loaded = asyncio.run(store.start_or_load(contender, nonce="contender", now=101))
+    assert loaded.owner is False
+    assert loaded.order_id == winner.order_id
 
 
 def test_d1_store_rejects_a_conflicting_redirect_after_the_first_is_persisted(fixture_catalogue, d1_database):

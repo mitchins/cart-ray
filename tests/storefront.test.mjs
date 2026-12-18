@@ -227,7 +227,7 @@ test("production checkout posts exactly the trusted browser payload", async () =
   let request;
   const checkout = await startCheckout({ checkoutEnabled: true, apiBaseUrl: "https://api.test.invalid" }, payload, async (...args) => {
     request = args;
-    return { ok: true, json: async () => ({ checkout_url: "https://checkout.stripe.test/session", session_id: "cs_test_1" }) };
+    return { ok:true,status:201, json: async () => ({ checkout_url: "https://checkout.stripe.test/session", session_id: "cs_test_1" }) };
   });
 
   assert.deepEqual(checkout, { url: "https://checkout.stripe.test/session", sessionId: "cs_test_1" });
@@ -313,7 +313,7 @@ test("return orchestration clears only the correlated unchanged cart and enables
     requestId: "checkout_fresh",
     storage,
     fetchImpl: async () => ({
-      ok: true,
+      ok:true,status:201,
       json: async () => ({ checkout_url: "https://checkout.stripe.test/fresh", session_id: "cs_test_fresh" }),
     }),
   });
@@ -339,7 +339,7 @@ test("a cart changed during checkout creation cannot be cleared by that checkout
   addToCart(cart, catalogue.products[1]);
   persistCart(storage, catalogue.version, cart, 2);
   await Promise.race([fetchStarted, checkoutPromise]);
-  resolveCheckout({ ok: true, json: async () => ({ checkout_url: "https://checkout.stripe.test/session", session_id: "cs_test_race" }) });
+  resolveCheckout({ ok:true,status:201, json: async () => ({ checkout_url: "https://checkout.stripe.test/session", session_id: "cs_test_race" }) });
   await checkoutPromise;
 
   const result = await processCheckoutReturn({
@@ -397,7 +397,7 @@ test("an authoritative expiry retains the cart for a fresh Checkout", async () =
     requestId: "checkout_after_expiry",
     storage,
     fetchImpl: async () => ({
-      ok: true,
+      ok:true,status:201,
       json: async () => ({ checkout_url: "https://checkout.stripe.test/after-expiry", session_id: "cs_test_fresh_expiry" }),
     }),
   });
