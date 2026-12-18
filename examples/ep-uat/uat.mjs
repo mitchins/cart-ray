@@ -38,7 +38,15 @@ if (testProducts.length && (!window.CARTRAY_CONNECTED_CATALOGUE || document.quer
         const requestId = pending() || crypto.randomUUID(); sessionStorage.setItem(pendingKey, requestId);
         const response = await fetch('/__uat/checkout', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({request_id:requestId, items:entries.map(([source_id,quantity]) => ({source_id:Number(source_id), quantity}))})});
         if (!response.ok) throw new Error('unavailable');
-        const data = await response.json(); const url = new URL(data.url);
+        const data = await response.json();
+        if (data.state !== undefined) {
+          if (!['pending', 'confirmed', 'expired'].includes(data.state) || data.url !== undefined ||
+              typeof data.session_id !== 'string' || !/^cs_[A-Za-z0-9_]+$/.test(data.session_id)) throw new Error('invalid outcome');
+          // Keep the owned request until the existing confirmation flow reconciles it.
+          location.assign('/uat-return/');
+          return;
+        }
+        const url = new URL(data.url);
         if (url.protocol !== 'https:' || url.hostname !== 'checkout.stripe.com') throw new Error('invalid redirect');
         location.assign(url.href);
       } catch { renderCart('Checkout is temporarily unavailable. Your cart is saved; retry to resume the same request.'); }

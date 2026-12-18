@@ -32,7 +32,7 @@ from provision_test_prices import amount_minor, dummy_followups
 from cartray.canonical import CanonicalItem
 from cartray.catalogue import CsvCatalogueSourceAdapter, build_catalogue_from_source
 from cartray.checkout import CheckoutService
-from cartray.models import CHECKOUT_REQUEST_ID_RE, CheckoutRequest
+from cartray.models import CHECKOUT_REQUEST_ID_RE, CheckoutRecoveryStatus, CheckoutRequest
 from cartray.reconciliation import StripeReconciliationService
 from cartray.store import ReconciliationCandidate, SqliteOrderStore
 from cartray.stripe import (
@@ -321,7 +321,14 @@ class TestLane:
             if existing and not hmac.compare_digest(existing["token_hash"], owner):
                 raise ValueError("order already bound")
             self.connection.execute("INSERT OR IGNORE INTO uat_order_owner VALUES (?,?)", (row["order_id"], owner))
-        return {"url": redirect.url, "session_id": redirect.session_id}
+        if isinstance(redirect, CheckoutRecoveryStatus):
+            if redirect.state not in {"pending", "confirmed", "expired"}:
+                raise ValueError("invalid checkout outcome")
+            return {"state": redirect.state, "session_id": redirect.session_id,
+                    **({"browser_proof": redirect.browser_proof} if redirect.browser_proof else {}),
+                    **({"receipt": redirect.receipt} if redirect.receipt else {})}
+        return {"url": redirect.url, "session_id": redirect.session_id,
+                **({"browser_proof": redirect.browser_proof} if redirect.browser_proof else {})}
 
     def start_native(self, owner, payload):
         """Use the public CartRay checkout ABI while retaining UAT purchase authority."""
@@ -338,7 +345,10 @@ class TestLane:
                 raise ValueError("offer not enabled for test checkout")
             items.append({"source_id": mapping["source_id"], "quantity": item["quantity"]})
         redirect = self.start(owner, {"request_id": payload["checkout_request_id"], "items": items}, native=True)
-        return {"checkout_url": redirect["url"], "session_id": redirect["session_id"]}
+        if "state" in redirect:
+            return redirect
+        return {"checkout_url": redirect["url"], "session_id": redirect["session_id"],
+                **({"browser_proof": redirect["browser_proof"]} if redirect.get("browser_proof") else {})}
 
     def _owned_checkout(self, owner, session_id, *, confirmed=False):
         row = self.connection.execute(
@@ -510,7 +520,8 @@ class Handler(SimpleHTTPRequestHandler):
                         result = self.lane.start_native(owner, payload)
                     else:
                         result = self.lane.start(owner, payload)
-                    return self.json_response(200, result)
+                    status = 201 if self.path == "/checkout" and "checkout_url" in result else 200
+                    return self.json_response(status, result)
                 if self.path == "/__uat/reconcile":
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= 4096:
