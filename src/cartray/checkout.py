@@ -141,10 +141,7 @@ class CheckoutService:
             raise CheckoutRecoveryRequired("checkout_outcome_unresolved", "submission_unknown")
         if attempt["phase"] == "not_submitted":
             raise CheckoutRecoveryRequired("checkout_outcome_unresolved", "not_submitted")
-        try:
-            attempt = await ledger.claim(attempt, now=int(time.time()))
-        except CheckoutInProgress as error:
-            raise CheckoutRecoveryRequired("checkout_busy", attempt["phase"], True, 2) from error
+        attempt = await self._claim_attempt(ledger, attempt)
         owned = attempt
         recorded = json.loads(attempt["spec_json"])["spec"]
         recorded["line_items"] = tuple(tuple(line) for line in recorded["line_items"])
@@ -188,7 +185,7 @@ class CheckoutService:
                 if current["phase"] == "submission_unknown":
                     raise CheckoutRecoveryRequired("checkout_outcome_unresolved", "submission_unknown") from error
                 raise CheckoutRecoveryRequired("checkout_resume_pending", current["phase"], True, 5) from error
-            attempt = await ledger.claim(attempt, now=int(time.time()))
+            attempt = await self._claim_attempt(ledger, attempt)
             owned = attempt
         try:
             await ledger.mirror(attempt, now=int(time.time()))
@@ -210,6 +207,18 @@ class CheckoutService:
             await self._cleanup(ledger, owned)
             raise CheckoutRecoveryRequired("checkout_resume_pending", attempt["phase"], True, 5) from error
         return await self._persisted_redirect(order.order_id, fingerprint, request.browser_challenge)
+
+    async def _claim_attempt(self, ledger, attempt):
+        try:
+            return await ledger.claim(attempt, now=int(time.time()))
+        except CheckoutInProgress as error:
+            current = await ledger.load(attempt["order_id"])
+            phase = current["phase"] if current is not None else "submission_unknown"
+            if phase == "prepared":
+                raise CheckoutRecoveryRequired("checkout_busy", phase, True, 2) from error
+            if phase in {"session_known", "sealed", "issued"}:
+                raise CheckoutRecoveryRequired("checkout_resume_pending", phase, True, 5) from error
+            raise CheckoutRecoveryRequired("checkout_outcome_unresolved", phase) from error
 
     async def _cleanup(self, ledger, owned):
         try:

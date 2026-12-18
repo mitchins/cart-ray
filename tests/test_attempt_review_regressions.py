@@ -261,9 +261,19 @@ def test_d1_committed_new_order_ack_loss_never_returns_owner(fixture_catalogue, 
         raise TimeoutError("synthetic committed batch acknowledgement loss")
 
     monkeypatch.setattr(database, "batch", lose_ack)
+    start_or_load = store.start_or_load
+    results = []
+
+    async def capture_start(*args, **kwargs):
+        result = await start_or_load(*args, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(store, "start_or_load", capture_start)
     # seed exercises the same real atomic insertion; its ambiguous return is a
     # non-authorizing winner load, never a legacy creation-lease reacquisition.
     order, _ = seed((store, database.conn), fixture_catalogue)
+    assert len(results) == 1 and results[0].owner is False
     attempt = asyncio.run(AttemptLedger(store).load(order.order_id))
     assert attempt["phase"] == "prepared"
     loaded = asyncio.run(store.start_or_load(order, nonce="loser", now=1000))

@@ -178,9 +178,15 @@ def test_failed_session_metadata_update_does_not_attach_redirect(checkout_servic
         async def sign(self, _payload):
             return bytes(64)
 
+        async def verify(self, _payload, signature):
+            return signature == bytes(64)
+
+    from cartray.stripe import CheckoutMetadataVerifier
+
     service.gateway = StripeCheckoutGateway(
         StripeApiClient("rk_test_fixture", FailingMetadataTransport()),
         CheckoutMetadataSealer("test", "test-key-1", Signature()),
+        CheckoutMetadataVerifier("test", {"test-key-1": Signature()}),
     )
 
     with pytest.raises(CheckoutRecoveryRequired, match="checkout_resume_pending"):

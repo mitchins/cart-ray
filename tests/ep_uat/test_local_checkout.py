@@ -15,6 +15,31 @@ spec.loader.exec_module(module)
 sys.path.pop(0)
 
 
+def test_local_gateway_has_recovery_verifier_and_rejects_missing_configuration_before_writes(fixture_catalogue):
+    import asyncio
+    from types import SimpleNamespace
+
+    from cartray.canonical import CanonicalItem
+    from cartray.checkout import CheckoutService
+    from cartray.models import CheckoutRequest
+    from cartray.store import SqliteOrderStore
+    from cartray.stripe import StripeCheckoutGateway
+
+    lane = object.__new__(module.TestLane)
+    lane.crypto = object()
+    lane.client = SimpleNamespace(secret_key="rk_test_synthetic")
+    gateway = lane._checkout_gateway()
+    assert gateway.projection_verifier is not None
+    assert gateway.projection_verifier.verifiers["ep-uat-local"] is lane.crypto
+    store = SqliteOrderStore.in_memory()
+    unconfigured = StripeCheckoutGateway(lane.client, gateway.sealer)
+    request = CheckoutRequest("missing-verifier", fixture_catalogue.version, (CanonicalItem("TEST-TEMPLATE", 1),))
+    with pytest.raises(RuntimeError, match="verification is not configured"):
+        asyncio.run(CheckoutService(fixture_catalogue, store, unconfigured).checkout(request))
+    assert store.connection.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
+    assert store.connection.execute("SELECT count(*) FROM checkout_creation_attempts").fetchone()[0] == 0
+
+
 def test_confirmation_scoped_to_current_owned_request():
     lane = object.__new__(module.TestLane)
     lane.connection = sqlite3.connect(":memory:")

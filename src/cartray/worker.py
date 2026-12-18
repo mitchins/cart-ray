@@ -388,7 +388,8 @@ def create_app(
         try:
             redirect = await (await service_factory(request.env)).checkout(request_data)
         except CheckoutProviderPolicyRejected:
-            return Response({"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+            return Response({"code": "checkout_authorization_blocked", "attempt_state": "unresolved",
+                "error": "Checkout is unavailable because the invoice policy requires attention.",
                 "preserve_attempt": True, "retryable": False}, status=503,
                 headers={**cors.response_headers(), "Cache-Control": "no-store"})
         except CheckoutValidationError as error:

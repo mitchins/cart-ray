@@ -132,7 +132,8 @@ function readBrowserAttempt(configuration, storage) {
       const durableRecovery = savedRecovery(saved.recovery);
       if (attempt.recovery !== undefined || saved.recovery !== undefined) {
         attempt.recovery = (localRecovery.retryAt ?? 0) > Date.now() && (localRecovery.retryAt ?? 0) > (durableRecovery.retryAt ?? 0)
-          ? localRecovery : (durableRecovery.retryAt ?? 0) > Date.now() ? durableRecovery : localRecovery;
+          ? localRecovery : (durableRecovery.retryAt ?? 0) > Date.now() ? durableRecovery
+            : uncertainStorageAttempts.has(attempt) ? localRecovery : durableRecovery;
       }
     } else {
       if (attempt && uncertainStorageAttempts.has(attempt)) {
@@ -398,8 +399,9 @@ function validRecoveryFields(body) {
 function savedRecovery(body) {
   if (!validRecoveryFields(body) || (body.retryable
     ? !Number.isSafeInteger(body.retry_after_seconds) || !Number.isSafeInteger(body.retryAt) || body.retryAt < 0 ||
-      body.retryAt > Date.now() + body.retry_after_seconds * 1000
+      body.retryAt > 8640000000000000
     : body.retryAt !== undefined)) return conservativeRecovery();
+  // Validate an absolute timestamp, not its distance from a wall clock that can step back.
   // Stored recovery is advisory UI guidance, never evidence permitting a new attempt.
   return { code: body.code, attempt_state: body.attempt_state, preserve_attempt: true, retryable: body.retryable,
     ...(body.retryable ? { retry_after_seconds: body.retry_after_seconds, retryAt: body.retryAt } : {}) };
@@ -422,7 +424,7 @@ export function checkoutRecoveryMessage(recovery) {
     idempotency_conflict: "Your saved checkout differs from this request. Contact the store for help.",
     checkout_invalid_request: "This checkout request could not be accepted. Your original checkout is saved. Contact the store for help.",
   };
-  const message = messages[recovery?.code] ?? "Your checkout outcome is not yet known. Your original checkout is saved. You can check the same request again.";
+  const message = messages[recovery?.code] ?? "Your checkout outcome is not yet known. Your original checkout is saved. You can resume the same request.";
   return recovery?.retryable ? `${message} Try the same checkout again in ${Math.max(0, Math.ceil(((recovery.retryAt ?? Date.now()) - Date.now()) / 1000))} seconds.` : message;
 }
 
@@ -599,30 +601,38 @@ export async function processCheckoutReturn({ configuration, sessionId, storage,
     if (state === "expired") await finishBrowserAttempt(configuration, storage, sessionId);
     return { state, cleared: false };
   }
+  let cleared = false;
+  let lockEntered = false;
   try {
-    await withAttemptLock(attemptKey(configuration), () => {
+    cleared = await withAttemptLock(attemptKey(configuration), () => {
+      lockEntered = true;
       const attempt = loadBrowserAttempt(configuration, storage);
-      if (attempt?.checkout?.sessionId !== sessionId) return;
-      saveAttemptHandover(configuration, storage, attempt);
-      if (persistedAttempts.has(attempt) || attempt.verifier || attempt.checkout.proof) {
-        saveAttemptPending(configuration, storage, attempt);
-        saveBrowserAttempt(storage, attemptKey(configuration), attempt, true);
-      } else storePendingCheckout(storage, attempt.checkout, attempt.catalogueVersion, new Map(attempt.items), attempt.revision);
-      uncertainStorageAttempts.delete(attempt);
+      if (attempt?.checkout?.sessionId === sessionId) {
+        saveAttemptHandover(configuration, storage, attempt);
+        if (persistedAttempts.has(attempt) || attempt.verifier || attempt.checkout.proof) {
+          saveAttemptPending(configuration, storage, attempt);
+          saveBrowserAttempt(storage, attemptKey(configuration), attempt, true);
+        } else storePendingCheckout(storage, attempt.checkout, attempt.catalogueVersion, new Map(attempt.items), attempt.revision);
+        uncertainStorageAttempts.delete(attempt);
+      }
+      const current = loadPersistedCart(storage, catalogue);
+      const pending = loadPendingCheckout(storage);
+      const matched = matchingPendingCheckout(sessionId, pending, current.cart, current.revision, catalogue.version);
+      if (matched) {
+        cart.clear();
+        try { storage?.removeItem(CART_STORAGE_KEY); } catch { /* storage is optional */ }
+      }
+      consumePendingCheckout(storage, sessionId);
+      retireBrowserAttempt(configuration, storage, sessionId);
+      return matched;
     });
   } catch {
     const receipt = verifiedReceipt(result?.receipt);
-    return { state, cleared: false, storageRecoveryRequired: true, ...(receipt ? { receipt } : {}) };
+    // Durable session-matched proof can be read/exchanged without mutating shared state.
+    const accessPath = await exchangeBrowserHandover(configuration, storage, sessionId, fetchImpl);
+    return { state, cleared: false, ...(lockEntered || !accessPath ? { storageRecoveryRequired: true } : {}),
+      ...(accessPath ? { accessPath } : {}), ...(receipt ? { receipt } : {}) };
   }
-  const current = loadPersistedCart(storage, catalogue);
-  const pending = loadPendingCheckout(storage);
-  const cleared = matchingPendingCheckout(sessionId, pending, current.cart, current.revision, catalogue.version);
-  if (cleared) {
-    cart.clear();
-    try { storage?.removeItem(CART_STORAGE_KEY); } catch { /* storage is optional */ }
-  }
-  consumePendingCheckout(storage, sessionId);
-  await finishBrowserAttempt(configuration, storage, sessionId);
   const receipt = verifiedReceipt(result?.receipt);
   const accessPath = await exchangeBrowserHandover(configuration, storage, sessionId, fetchImpl);
   return { state, cleared, ...(receipt ? { receipt } : {}), ...(accessPath ? { accessPath } : {}) };

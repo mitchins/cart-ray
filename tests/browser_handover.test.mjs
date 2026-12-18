@@ -22,6 +22,79 @@ function options(storage, overrides={}) {
 }
 function response(value=result) { return {ok:true,status:201, json:async()=>value}; }
 
+test('expired local busy guidance yields to another tab saved authorization block',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:10000});
+  const storage=storageFixture();
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>({ok:false,status:503,json:async()=>({
+    code:'checkout_busy',attempt_state:'prepared',preserve_attempt:true,retryable:true,retry_after_seconds:2,
+  })})})));
+  t.mock.timers.tick(2001);
+  const saved=JSON.parse(storage.getItem(attemptKey));
+  saved.recovery={code:'checkout_authorization_blocked',attempt_state:'prepared',preserve_attempt:true,retryable:false};
+  storage.setItem(attemptKey,JSON.stringify(saved));
+  assert.equal(loadBrowserAttempt(configuration,storage).recovery.code,'checkout_authorization_blocked');
+});
+
+test('clock step-back retains the saved retry wait and frozen request without an early POST',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:10000});
+  const storage=storageFixture();let posts=0;
+  const fetchImpl=async()=>{posts++;return {ok:false,status:503,json:async()=>({
+    code:'checkout_busy',attempt_state:'prepared',preserve_attempt:true,retryable:true,retry_after_seconds:2,
+  })};};
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  const original=JSON.parse(storage.getItem(attemptKey)).payload;
+  t.mock.timers.setTime(1000);
+  const fresh=await import(`../storefront/app.js?clock-step-back=${crypto.randomUUID()}`);
+  await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,1);
+  assert.equal(fresh.loadBrowserAttempt(configuration,storage).recovery.retryAt,12000);
+  assert.deepEqual(JSON.parse(storage.getItem(attemptKey)).payload,original);
+  t.mock.timers.setTime(12000);
+  await assert.rejects(fresh.createCheckoutAndStorePending(options(storage,{fetchImpl})));
+  assert.equal(posts,2);
+});
+
+for(const lockMode of ['absent','rejected'])test(`confirmed return exchanges durable proof with ${lockMode} Web Locks without cleanup`,async()=>{
+  const storage=storageFixture(),cart=new Map([['A',1]]);
+  persistCart(storage,catalogue.version,cart,1);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  const before=new Map(storage.data);
+  const descriptors=new Map(['window','navigator'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  let exchanges=0;
+  try {
+    globalThis.window={};
+    Object.defineProperty(globalThis,'navigator',{value:lockMode==='absent'?{}:{locks:{request:async()=>{throw Error('lock unavailable');}}},configurable:true});
+    const returned=await processCheckoutReturn({configuration,sessionId:result.session_id,storage,catalogue,cart,revision:1,
+      poll:async()=>({state:'confirmed'}),fetchImpl:async(url,request)=>{
+        exchanges++;assert.equal(url,`${configuration.apiBaseUrl}/checkout-access`);
+        assert.equal(JSON.parse(request.body).session_id,result.session_id);return response({path});
+      }});
+    assert.equal(returned.accessPath,path);assert.equal(returned.cleared,false);
+    assert.equal(exchanges,1);assert.equal(cart.size,1);assert.deepEqual(storage.data,before);
+  } finally {
+    for(const [key,descriptor] of descriptors){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];}
+  }
+});
+
+for(const proofState of ['missing','mismatched','unreadable'])test(`lockless return retains storage guidance for ${proofState} handover`,async()=>{
+  const storage=storageFixture(),cart=new Map([['A',1]]);
+  await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
+  if(proofState==='missing')storage.removeItem(handoverKey);
+  if(proofState==='mismatched')storage.setItem(handoverKey,JSON.stringify({
+    ...JSON.parse(storage.getItem(handoverKey)),sessionId:'cs_test_other',
+  }));
+  if(proofState==='unreadable')storage.getItem=()=>{throw Error('blocked');};
+  const before=new Map(storage.data),previous=new Map(['window','navigator'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  try {
+    globalThis.window={};
+    Object.defineProperty(globalThis,'navigator',{value:{},configurable:true});
+    const returned=await processCheckoutReturn({configuration,sessionId:result.session_id,storage,catalogue,cart,revision:1,
+      poll:async()=>({state:'confirmed'}),fetchImpl:async()=>assert.fail('unsafe proof must not exchange')});
+    assert.equal(returned.accessPath,undefined);assert.equal(returned.storageRecoveryRequired,true);
+    assert.equal(returned.cleared,false);assert.equal(cart.size,1);assert.deepEqual(storage.data,before);
+  } finally {for(const [key,descriptor] of previous){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];}}
+});
+
 test('stale storage repair adopts another client same-request positive session without a third POST',async()=>{
   const storage=storageFixture(),write=storage.setItem;let fail=true,posts=0,gets=0;
   storage.setItem=(key,value)=>{if(fail&&key===attemptKey&&JSON.parse(value).recovery)throw Error('blocked');write(key,value);};
@@ -60,7 +133,9 @@ test('fresh return client cannot retire confirmed proof after two failed handove
 test('expired durable retry guidance cannot replace newer unresolved guidance; positive sessions remove guidance',async t=>{
   t.mock.timers.enable({apis:['Date'],now:1000});
   const storage=storageFixture(),write=storage.setItem;
+  storage.setItem=(key,value)=>{if(key===attemptKey&&JSON.parse(value).recovery)throw Error('unsaved newer outcome');write(key,value);};
   await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>({ok:false,status:503,json:async()=>({})})})));
+  storage.setItem=write;
   const saved=JSON.parse(storage.getItem(attemptKey));saved.recovery={code:'checkout_busy',attempt_state:'prepared',preserve_attempt:true,retryable:true,retry_after_seconds:2,retryAt:999};
   write(attemptKey,JSON.stringify(saved));
   assert.equal(loadBrowserAttempt(configuration,storage).recovery.code,'checkout_outcome_unresolved');
@@ -172,7 +247,7 @@ test('corrupt persisted recovery is advisory only and cannot lock or replace the
   const original=JSON.parse(originalStorage.getItem(attemptKey));
   const valid={code:'checkout_busy',attempt_state:'prepared',preserve_attempt:true,retryable:true,retry_after_seconds:2,retryAt:Date.now()+2000};
   const corrupt=[null,[],{}, {...valid,code:'unknown'}, {...valid,preserve_attempt:false}, {...valid,retryable:'true'},
-    {...valid,retry_after_seconds:301}, ...['9999999999999999',null,-1,1.5,Number.MAX_SAFE_INTEGER,Date.now()+301000].map(retryAt=>({...valid,retryAt})),
+    {...valid,retry_after_seconds:301}, ...['9999999999999999',null,-1,1.5,Number.MAX_SAFE_INTEGER,8640000000000001].map(retryAt=>({...valid,retryAt})),
     {code:'checkout_outcome_unresolved',attempt_state:'submission_unknown',preserve_attempt:true,retryable:false,retryAt:Date.now()+1000}];
   for(const recovery of corrupt){
     const storage=storageFixture(),saved={...original,recovery};
@@ -697,8 +772,9 @@ test('native confirmed storage guidance retains the return URL and recovers acce
   const storage=storageFixture();await createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>response()}));
   const write=storage.setItem;let fail=true;
   storage.setItem=(key,value)=>{if(fail&&key===handoverKey)throw Error('blocked');write(key,value);};
-  const previous=new Map(['window','document','fetch'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  const previous=new Map(['window','document','fetch','navigator'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
   try{
+    Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>action()}},configurable:true});
     for(const retry of [false,true]){
       fail=!retry;const fixture=nativeReturnDocument();
       const location={pathname:'/purchase-return/',search:`?checkout=complete&session_id=${result.session_id}`,assign:()=>assert.fail('no checkout navigation')};

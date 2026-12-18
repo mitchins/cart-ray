@@ -543,14 +543,19 @@ def test_worker_invoice_failures_are_unavailable_not_public_validation_errors(
         "checkout_request_id": "unavailable-invoice", "manifest_version": fixture_catalogue.version,
         "items": [{"product_key": "TEST-TEMPLATE", "quantity": 1}],
     }
-    status, _, body = client.request("POST", "/checkout", json_data=payload, headers={
+    status, headers, body = client.request("POST", "/checkout", json_data=payload, headers={
         "origin": origin, "cf-connecting-ip": "192.0.2.1",
         "content-length": str(len(json.dumps(payload).encode())),
     })
     factory.assert_awaited_once()
     assert status == 503
-    assert json.loads(body) == {"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
-                                "preserve_attempt": True, "retryable": False}
+    expected = {"code": "checkout_outcome_unresolved", "attempt_state": "submission_unknown",
+                "preserve_attempt": True, "retryable": False}
+    if failure == "provider":
+        expected.update(code="checkout_authorization_blocked", attempt_state="unresolved",
+                        error="Checkout is unavailable because the invoice policy requires attention.")
+    assert json.loads(body) == expected
+    assert "retry-after" not in {key.lower() for key in headers}
     assert backend.conn.total_changes == before
     assert all(method == "GET" for method, _, _, _ in transport.requests)
     assert len(transport.requests) == (0 if failure == "configuration" else 2)

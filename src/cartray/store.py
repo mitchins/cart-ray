@@ -554,11 +554,11 @@ class SqliteOrderStore:
                      AND s.external_session_id IS NOT NULL
                      AND (? IS NULL OR s.order_id=?)
                      AND s.updated_at <= ?
-                     AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?)
+                     AND (? IS NOT NULL OR r.next_attempt_at IS NULL OR r.next_attempt_at <= ?)
                      AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= ?)
                    ORDER BY COALESCE(r.next_attempt_at, s.updated_at), s.order_id
                    LIMIT ?""",
-                (target_order_id, target_order_id, stale_before, now, now, limit),
+                (target_order_id, target_order_id, stale_before, target_order_id, now, now, limit),
             ).fetchall()
             claimed: list[ReconciliationCandidate] = []
             for row in rows:
@@ -574,13 +574,14 @@ class SqliteOrderStore:
                     """UPDATE checkout_reconciliations
                        SET attempt_count = attempt_count + 1, lease_token = ?, lease_expires_at = ?,
                            last_attempt_at = ?, updated_at = ?
-                       WHERE order_id = ? AND session_id = ? AND next_attempt_at <= ?
+                       WHERE order_id = ? AND session_id = ? AND (? IS NOT NULL OR next_attempt_at <= ?)
                          AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
                          AND EXISTS (
                            SELECT 1 FROM checkout_sessions
                            WHERE order_id = ? AND external_session_id = ? AND settlement_state = 'pending'
                          )""",
-                    (token, now + lease_seconds, now, now, order_id, session_id, now, now, order_id, session_id),
+                    (token, now + lease_seconds, now, now, order_id, session_id,
+                     target_order_id, now, now, order_id, session_id),
                 )
                 if updated.rowcount == 1:
                     attempt_count = self.connection.execute(
@@ -1154,12 +1155,12 @@ class D1OrderStore:
                      AND s.external_session_id IS NOT NULL
                      AND (? IS NULL OR s.order_id=?)
                      AND s.updated_at <= ?
-                     AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?)
+                     AND (? IS NOT NULL OR r.next_attempt_at IS NULL OR r.next_attempt_at <= ?)
                      AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= ?)
                    ORDER BY COALESCE(r.next_attempt_at, s.updated_at), s.order_id
                    LIMIT ?"""
             )
-            .bind(target_order_id, target_order_id, stale_before, now, now, limit)
+            .bind(target_order_id, target_order_id, stale_before, target_order_id, now, now, limit)
             .all()
         )
         claimed: list[ReconciliationCandidate] = []
@@ -1180,14 +1181,15 @@ class D1OrderStore:
                     """UPDATE checkout_reconciliations
                        SET attempt_count = attempt_count + 1, lease_token = ?, lease_expires_at = ?,
                            last_attempt_at = ?, updated_at = ?
-                       WHERE order_id = ? AND session_id = ? AND next_attempt_at <= ?
+                       WHERE order_id = ? AND session_id = ? AND (? IS NOT NULL OR next_attempt_at <= ?)
                          AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
                          AND EXISTS (
                            SELECT 1 FROM checkout_sessions
                            WHERE order_id = ? AND external_session_id = ? AND settlement_state = 'pending'
                          )"""
                 )
-                .bind(token, now + lease_seconds, now, now, order_id, session_id, now, now, order_id, session_id)
+                .bind(token, now + lease_seconds, now, now, order_id, session_id,
+                      target_order_id, now, now, order_id, session_id)
                 .run()
             )
             if _changes(claimed_result) != 1:

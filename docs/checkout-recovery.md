@@ -11,12 +11,18 @@ pre-await lease timestamps. Corrections defer catalogue loading to creation,
 validate immutable provider facts and monotonic terminal observations on each
 read, and refresh ownership fences before mutation and dispatch. A committed
 unknown submission boundary stays unknown even when dispatch is prevented.
+These are refreshed application-clock checks with owner-token/generation CAS and
+post-commit dispatch verification, not a database-clock execution deadline or an
+atomic database/provider transport guarantee. A queued D1 write may commit after
+its observed deadline; that does not authorize a replacement submission. Positive
+session/redirect evidence remains immutable and generation fences reject a
+successor owner's conflicting write. No claim of global provider CAS is made.
 Typed invoice-policy rejection preserves non-retryable prepared authorization
 blocks without reporting fresh merchant policy failures as buyer input errors.
 An empty saleable catalogue no longer blocks a confirmed GEL return.
 
-The corrected local suite passes 1,340 Python tests (one existing optional skip)
-and 262 Node tests. All 15 original independent synthetic probes cease reproducing
+The corrected local suite passes 1,349 Python tests (one existing optional skip)
+and 269 Node tests. All 15 original independent synthetic probes cease reproducing
 their findings. These fixes still require final review and exact-revision CI;
 neither previous review approval nor previous CI qualifies a changed revision.
 The follow-up review also reproduced a subtotal-equality regression for
@@ -24,6 +30,16 @@ discounted and fully discounted confirmed purchases. Totals are now validated as
 nonnegative integers, not assumed equal to the pre-discount line subtotal.
 Both storage backends cover receipt and cryptographically verified browser-proof
 recovery after a sealed-before-attachment interruption and confirmed settlement.
+
+The completed automated review also prompted bounded corrections to targeted
+reconciliation backoff, contention phase reporting, example gateway verifier
+configuration and browser guidance/confirmed-return recovery. Missing gateway
+verification now fails before order persistence or provider creation. Explicit
+targeted reconciliation bypasses scheduled backoff, not an active lease; ordinary
+scheduled eligibility and per-claim attempt counting remain unchanged.
+Fresh provider-policy rejection reports blocked/unresolved guidance, not a false
+known submission, while retaining the same browser request across potential races.
+These additional changes require fresh exact-revision review and CI.
 
 The staged local candidate was copied into an isolated publication worktree;
 the original working copy remains untouched. Fresh local verification passed
@@ -529,8 +545,12 @@ In mount storefront's submit/catch/render recovery path, show distinct preparing
 resuming known session, authorization blocked and outcome unresolved messages.
 Only busy/pre-submission/resume states enable same-request retry after the stated
 delay; bounded automatic retries (at most three per user action) stop visibly.
-Unknown state offers a manual same-request status recheck, never a new ID; this
-POST must only read/resume the persisted authority state. Keep current known
+Browser uncertainty does not establish durable submission. Manual Resume sends
+the identical frozen request, never a new ID. The server may create under current
+authorization only when no recorded order exists or positive prepared authority
+permits submission. Durable submission_unknown and ambiguous legacy orders never
+authorize creation. This is "Resume the same checkout", not a read-only status
+operation or a promise that the original HTTP request reached the server. Keep known
 session checkout-status and receipt/proof handling unchanged. Do not navigate,
 clear cart, or retire an attempt until existing successful handover or verified
 settlement/expiry rules permit it. No new auth/status endpoint is proposed.

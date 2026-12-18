@@ -84,6 +84,8 @@ class StripeRecoveryMixin:
         from .stripe import _checkout_session_form
         if not self.client.secret_key.startswith(("sk_test_", "rk_test_")):
             raise ValueError("recovery requires TEST credentials")
+        if self.projection_verifier is None:
+            raise RuntimeError("checkout recovery verification is not configured")
         # Validate configuration before the submission boundary without a request.
         checkout_url(self.checkout_origin.rstrip("/") + "/", self.checkout_origin)
         return {"spec": asdict(spec), "form": _checkout_session_form(spec)}

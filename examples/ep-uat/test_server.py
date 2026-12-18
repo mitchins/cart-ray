@@ -233,14 +233,14 @@ class TestLane:
         self.checkout = CheckoutService(
             self.catalogue,
             self.store,
-            StripeCheckoutGateway(self.client, CheckoutMetadataSealer("test", "ep-uat-local", self.crypto)),
+            self._checkout_gateway(),
             success_url=f"http://localhost:{port + 1}/" if no_return else f"http://localhost:{port}/uat-return/",
             cancel_url=f"http://localhost:{port}/cart/",
         )
         self.native_checkout = CheckoutService(
             self.catalogue,
             self.store,
-            StripeCheckoutGateway(self.client, CheckoutMetadataSealer("test", "ep-uat-local", self.crypto)),
+            self._checkout_gateway(),
             success_url=(
                 f"http://localhost:{port + 1}/"
                 if no_return
@@ -251,6 +251,13 @@ class TestLane:
         self.reconciler = StripeReconciliationService(
             self.store,
             StripeCheckoutSessionRetriever(self.client),
+            CheckoutMetadataVerifier("test", {"ep-uat-local": self.crypto}),
+        )
+
+    def _checkout_gateway(self):
+        return StripeCheckoutGateway(
+            self.client,
+            CheckoutMetadataSealer("test", "ep-uat-local", self.crypto),
             CheckoutMetadataVerifier("test", {"ep-uat-local": self.crypto}),
         )
 
