@@ -15,10 +15,15 @@ Typed invoice-policy rejection preserves non-retryable prepared authorization
 blocks without reporting fresh merchant policy failures as buyer input errors.
 An empty saleable catalogue no longer blocks a confirmed GEL return.
 
-The corrected local suite passes 1,336 Python tests (one existing optional skip)
+The corrected local suite passes 1,340 Python tests (one existing optional skip)
 and 262 Node tests. All 15 original independent synthetic probes cease reproducing
 their findings. These fixes still require final review and exact-revision CI;
 neither previous review approval nor previous CI qualifies a changed revision.
+The follow-up review also reproduced a subtotal-equality regression for
+discounted and fully discounted confirmed purchases. Totals are now validated as
+nonnegative integers, not assumed equal to the pre-discount line subtotal.
+Both storage backends cover receipt and cryptographically verified browser-proof
+recovery after a sealed-before-attachment interruption and confirmed settlement.
 
 The staged local candidate was copied into an isolated publication worktree;
 the original working copy remains untouched. Fresh local verification passed

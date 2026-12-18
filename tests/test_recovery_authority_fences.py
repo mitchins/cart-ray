@@ -1,4 +1,8 @@
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -30,7 +34,7 @@ def test_final_provider_read_cannot_contradict_validated_evidence(backend, fixtu
                     elif contradiction == "currency":
                         result["currency"] = "usd"
                     elif contradiction == "amount":
-                        result["amount_total"] += 1
+                        result["amount_total"] = -1
                     elif contradiction in {"pi", "observed_pi"}:
                         result["payment_intent"] = "pi_different"
                     else:
@@ -159,4 +163,52 @@ def test_known_session_recovers_without_current_catalogue(backend, fixture_catal
 
     recovery = CheckoutService(None, backend[0], gateway, catalogue_loader=unavailable)
     assert asyncio.run(recovery.checkout(request)).session_id == "cs_test_fixture"
+    assert provider.creates == 1
+
+
+@pytest.mark.parametrize("total", [1250, 0])
+def test_discounted_confirmed_session_recovers_receipt_and_signed_proof(
+    backend, fixture_catalogue, monkeypatch, total,
+):
+    provider = ProviderFixture(fixture_catalogue.product("TEST-TEMPLATE"), "normal")
+    assert provider.product.price.amount_minor == 2500
+    gateway = StripeCheckoutGateway(provider, CheckoutMetadataSealer("test", "fixture", SigningFixture()),
+        CheckoutMetadataVerifier("test", {"fixture": SigningFixture()}))
+    secret = "local-test-key-" * 3
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(bytes(range(32))).digest()).rstrip(b"=").decode()
+    request = CheckoutRequest("discounted", fixture_catalogue.version, (CanonicalItem("TEST-TEMPLATE", 1),),
+        browser_challenge=challenge)
+    service = CheckoutService(fixture_catalogue, backend[0], gateway,
+        browser_access_key=secret, merchant_id="merchant")
+    attach = backend[0].attach_redirect
+
+    async def interrupted(*args, **kwargs):
+        raise OSError("synthetic sealed-before-attachment crash")
+
+    monkeypatch.setattr(backend[0], "attach_redirect", interrupted)
+    with pytest.raises(CheckoutRecoveryRequired, match="checkout_resume_pending"):
+        asyncio.run(service.checkout(request))
+    assert backend[1].execute("SELECT phase FROM checkout_creation_attempts").fetchone()[0] == "sealed"
+    monkeypatch.setattr(backend[0], "attach_redirect", attach)
+    provider.raw.update(status="complete", payment_status="paid" if total else "no_payment_required",
+        amount_total=total, url=None)
+    order_id = provider.raw["metadata"]["cr_order_id"]
+    asyncio.run(gateway.reconcile_known(backend[0], order_id, provider.raw["id"]))
+    assert asyncio.run(backend[0].checkout_status(provider.raw["id"])) == "confirmed"
+
+    for _ in range(2):
+        result = asyncio.run(service.checkout(request))
+        assert result.state == "confirmed" and result.session_id == provider.raw["id"]
+        assert result.receipt == asyncio.run(backend[0].checkout_receipt(result.session_id))
+        assert result.receipt
+        encoded, signature = result.browser_proof.split(".")
+        material = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        key = hmac.new(secret.encode(), b"cartray-browser-handover-key-v1", hashlib.sha256).digest()
+        expected = base64.urlsafe_b64encode(hmac.new(key, material, hashlib.sha256).digest()).rstrip(b"=").decode()
+        assert hmac.compare_digest(signature, expected)
+        scope = json.loads(material)
+        assert scope[:5] == ["browser-handover-v1", "merchant", "test", order_id, result.session_id]
+        assert scope[6] == challenge
+    row = backend[1].execute("SELECT redirect_url,stripe_amount_total_minor FROM checkout_sessions").fetchone()
+    assert tuple(row) == (None, total)
     assert provider.creates == 1

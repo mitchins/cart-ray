@@ -174,7 +174,7 @@ class StripeRecoveryMixin:
             validate_invoice(snapshot, spec, lines)
             total = snapshot.get("amount_total")
             if (snapshot.get("currency") != facts["currency"] or type(total) is not int
-                    or total != sum(quantity * amount for _, quantity, amount, _ in facts["lines"])):
+                    or total < 0):
                 raise SettlementInconsistency("provider total or currency mismatch")
             current_pi = snapshot.get("payment_intent")
             if observed_pi is not None and current_pi != observed_pi:
