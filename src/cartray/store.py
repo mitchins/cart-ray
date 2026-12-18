@@ -259,6 +259,7 @@ class ReconciliationCandidate:
     session_id: str
     lease_token: str
     attempt_count: int
+    targeted: bool = False
 
 
 class SettlementRejection(StrEnum):
@@ -587,7 +588,8 @@ class SqliteOrderStore:
                     attempt_count = self.connection.execute(
                         "SELECT attempt_count FROM checkout_reconciliations WHERE order_id = ?", (order_id,)
                     ).fetchone()["attempt_count"]
-                    claimed.append(ReconciliationCandidate(order_id, session_id, token, attempt_count))
+                    claimed.append(ReconciliationCandidate(
+                        order_id, session_id, token, attempt_count, targeted=target_order_id is not None))
             return tuple(claimed)
 
     async def finish_reconciliation_retry(
@@ -606,7 +608,9 @@ class SqliteOrderStore:
         with self.connection:
             updated = self.connection.execute(
                 """UPDATE checkout_reconciliations
-                   SET next_attempt_at = ?, lease_token = NULL, lease_expires_at = NULL, last_outcome = ?,
+                   SET next_attempt_at = CASE WHEN ? AND next_attempt_at > ?
+                           THEN MIN(next_attempt_at, ?) ELSE ? END,
+                       lease_token = NULL, lease_expires_at = NULL, last_outcome = ?,
                        last_error = ?, observed_status = ?, observed_payment_status = ?,
                        observed_amount_total_minor = ?, updated_at = ?
                    WHERE order_id = ? AND session_id = ? AND lease_token = ?
@@ -615,6 +619,9 @@ class SqliteOrderStore:
                        WHERE order_id = ? AND external_session_id = ? AND settlement_state = 'pending'
                      )""",
                 (
+                    int(candidate.targeted),
+                    now,
+                    next_attempt_at,
                     next_attempt_at,
                     outcome,
                     error,
@@ -1199,7 +1206,8 @@ class D1OrderStore:
             )
             if claimed_row is None:
                 raise SettlementInconsistency("CartRay reconciliation claim disappeared")
-            claimed.append(ReconciliationCandidate(order_id, session_id, token, claimed_row["attempt_count"]))
+            claimed.append(ReconciliationCandidate(
+                order_id, session_id, token, claimed_row["attempt_count"], targeted=target_order_id is not None))
         return tuple(claimed)
 
     async def finish_reconciliation_retry(
@@ -1218,7 +1226,9 @@ class D1OrderStore:
         result = await (
             self.database.prepare(
                 """UPDATE checkout_reconciliations
-                   SET next_attempt_at = ?, lease_token = NULL, lease_expires_at = NULL, last_outcome = ?,
+                   SET next_attempt_at = CASE WHEN ? AND next_attempt_at > ?
+                           THEN MIN(next_attempt_at, ?) ELSE ? END,
+                       lease_token = NULL, lease_expires_at = NULL, last_outcome = ?,
                        last_error = ?, observed_status = ?, observed_payment_status = ?,
                        observed_amount_total_minor = ?, updated_at = ?
                    WHERE order_id = ? AND session_id = ? AND lease_token = ?
@@ -1228,6 +1238,9 @@ class D1OrderStore:
                      )"""
             )
             .bind(
+                int(candidate.targeted),
+                now,
+                next_attempt_at,
                 next_attempt_at,
                 outcome,
                 error,

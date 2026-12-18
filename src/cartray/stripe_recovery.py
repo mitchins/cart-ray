@@ -80,18 +80,22 @@ def validate_invoice(raw, order_spec, lines):
 
 
 class StripeRecoveryMixin:
+    def _require_recovery_verifier(self):
+        if self.projection_verifier is None:
+            raise RuntimeError("checkout recovery verification is not configured")
+
     def prepare_create(self, spec):
         from .stripe import _checkout_session_form
         if not self.client.secret_key.startswith(("sk_test_", "rk_test_")):
             raise ValueError("recovery requires TEST credentials")
-        if self.projection_verifier is None:
-            raise RuntimeError("checkout recovery verification is not configured")
+        self._require_recovery_verifier()
         # Validate configuration before the submission boundary without a request.
         checkout_url(self.checkout_origin.rstrip("/") + "/", self.checkout_origin)
         return {"spec": asdict(spec), "form": _checkout_session_form(spec)}
 
     async def submit_create(self, attempt, spec, before_transport, checkpoint):
         from .stripe import _STRIPE_SESSION_ID_RE
+        self._require_recovery_verifier()
         form = json.loads(attempt["spec_json"])["form"]
         await before_transport()
         raw = await self.client.post("/v1/checkout/sessions", form, idempotency_key=attempt["idempotency_key"])
@@ -113,6 +117,7 @@ class StripeRecoveryMixin:
 
     async def resume_session(self, attempt, spec):
         from .stripe import StripeCheckoutSessionRetriever
+        self._require_recovery_verifier()
         if attempt["response_pi_state"] == "invalid":
             raise SettlementInconsistency("invalid checkpoint PaymentIntent")
         session_id = attempt["session_id"]

@@ -108,3 +108,49 @@ def test_lost_checkout_claim_reports_reloaded_known_phase_without_second_create(
     assert actual["owner_token"] == successors[0]["owner_token"]
     assert actual["owner_generation"] == successors[0]["owner_generation"]
     assert len(gateway.requests) == (1 if claim_site == "post_submit" else 0)
+
+
+@pytest.mark.parametrize("due_retry", ["scheduled", "targeted"])
+def test_manual_failures_preserve_future_deadline_but_due_failures_reschedule(
+    backend, fixture_catalogue, due_retry,
+):
+    _, order, _, session = known_session(backend, fixture_catalogue)
+
+    class Retriever:
+        calls = 0
+        failing = True
+
+        async def retrieve(self, session_id):
+            self.calls += 1
+            assert session_id == session.session_id
+            if self.failing:
+                raise TimeoutError("synthetic repeated transient failure")
+            return session
+
+    retriever = Retriever()
+    service = StripeReconciliationService(backend[0], retriever, FixtureProjectionVerifier())
+
+    def audit(count, deadline):
+        row = backend[1].execute("SELECT * FROM checkout_reconciliations").fetchone()
+        assert row["attempt_count"] == count and retriever.calls == count
+        assert row["next_attempt_at"] == deadline and row["lease_token"] is None
+
+    for count, now in enumerate((10000, 10001, 10002), start=1):
+        with pytest.raises(TimeoutError):
+            asyncio.run(service.reconcile_known(order.order_id, session.session_id, now=now))
+        audit(count, 13600)
+    assert asyncio.run(service.reconcile(now=10003)).claimed == 0
+    audit(3, 13600)
+
+    if due_retry == "scheduled":
+        result = asyncio.run(service.reconcile(now=13600))
+        assert result.claimed == 1 and result.failures == 1
+    else:
+        with pytest.raises(TimeoutError):
+            asyncio.run(service.reconcile_known(order.order_id, session.session_id, now=13600))
+    audit(4, 13600 + 28800)
+    retriever.failing = False
+    asyncio.run(service.reconcile_known(order.order_id, session.session_id, now=13601))
+    row = backend[1].execute("SELECT attempt_count,last_outcome FROM checkout_reconciliations").fetchone()
+    assert tuple(row) == (5, "confirmed") and retriever.calls == 5
+    assert asyncio.run(backend[0].checkout_status(session.session_id)) == "confirmed"

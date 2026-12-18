@@ -21,8 +21,8 @@ Typed invoice-policy rejection preserves non-retryable prepared authorization
 blocks without reporting fresh merchant policy failures as buyer input errors.
 An empty saleable catalogue no longer blocks a confirmed GEL return.
 
-The corrected local suite passes 1,349 Python tests (one existing optional skip)
-and 269 Node tests. All 15 original independent synthetic probes cease reproducing
+The corrected local suite passes 1,361 Python tests (one existing optional skip)
+and 271 Node tests. All 15 original independent synthetic probes cease reproducing
 their findings. These fixes still require final review and exact-revision CI;
 neither previous review approval nor previous CI qualifies a changed revision.
 The follow-up review also reproduced a subtotal-equality regression for
@@ -36,7 +36,13 @@ reconciliation backoff, contention phase reporting, example gateway verifier
 configuration and browser guidance/confirmed-return recovery. Missing gateway
 verification now fails before order persistence or provider creation. Explicit
 targeted reconciliation bypasses scheduled backoff, not an active lease; ordinary
-scheduled eligibility and per-claim attempt counting remain unchanged.
+scheduled eligibility and per-claim attempt counting remain unchanged. Targeted
+failures preserve an earlier existing future scheduled deadline instead of
+postponing it; due/new-row and ordinary scheduled failures keep normal retry rules.
+Verifier prerequisites cover fresh preparation, prepared submission and known
+session resume before provider reads/writes; already-issued replay remains intact.
+Saved UI retry guidance has a bounded 300-second future horizon. Corrupt larger
+deadlines retain the attempt under conservative guidance rather than locking it.
 Fresh provider-policy rejection reports blocked/unresolved guidance, not a false
 known submission, while retaining the same browser request across potential races.
 These additional changes require fresh exact-revision review and CI.

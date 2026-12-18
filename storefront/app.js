@@ -399,9 +399,9 @@ function validRecoveryFields(body) {
 function savedRecovery(body) {
   if (!validRecoveryFields(body) || (body.retryable
     ? !Number.isSafeInteger(body.retry_after_seconds) || !Number.isSafeInteger(body.retryAt) || body.retryAt < 0 ||
-      body.retryAt > 8640000000000000
+      body.retryAt > Date.now() + MAX_CHECKOUT_RETRY_SECONDS * 1000
     : body.retryAt !== undefined)) return conservativeRecovery();
-  // Validate an absolute timestamp, not its distance from a wall clock that can step back.
+  // Allow bounded clock step-back without letting corrupt guidance lock Resume indefinitely.
   // Stored recovery is advisory UI guidance, never evidence permitting a new attempt.
   return { code: body.code, attempt_state: body.attempt_state, preserve_attempt: true, retryable: body.retryable,
     ...(body.retryable ? { retry_after_seconds: body.retry_after_seconds, retryAt: body.retryAt } : {}) };

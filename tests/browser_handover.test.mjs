@@ -35,6 +35,28 @@ test('expired local busy guidance yields to another tab saved authorization bloc
   assert.equal(loadBrowserAttempt(configuration,storage).recovery.code,'checkout_authorization_blocked');
 });
 
+for(const freshModule of [false,true])test(`year-future saved cooldown is conservative guidance and recovers the same HTTP request ${freshModule?'after reload':'from cache'}`,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:10000});
+  const storage=storageFixture();
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>({ok:false,status:503,json:async()=>({})})})));
+  const saved=JSON.parse(storage.getItem(attemptKey)),originalPayload=saved.payload;
+  saved.recovery={code:'checkout_busy',attempt_state:'prepared',preserve_attempt:true,retryable:true,
+    retry_after_seconds:2,retryAt:Date.now()+365*24*60*60*1000};
+  storage.setItem(attemptKey,JSON.stringify(saved));
+  const client=freshModule?await import(`../storefront/app.js?year-future=${crypto.randomUUID()}`)
+    :{loadBrowserAttempt,createCheckoutAndStorePending};
+  const loaded=client.loadBrowserAttempt(configuration,storage);
+  assert.equal(loaded.recovery.code,'checkout_outcome_unresolved');
+  assert.equal(loaded.recovery.retryAt,undefined);assert.deepEqual(loaded.payload,originalPayload);
+  assert.ok(storage.getItem(attemptKey));
+  let posts=0;
+  await client.createCheckoutAndStorePending(options(storage,{fetchImpl:async(url,request)=>{
+    posts++;assert.equal(url,`${configuration.apiBaseUrl}/checkout`);assert.equal(request.method,'POST');
+    assert.deepEqual(JSON.parse(request.body),originalPayload);return response();
+  }}));
+  assert.equal(posts,1);assert.equal(JSON.parse(storage.getItem(attemptKey)).payload.checkout_request_id,originalPayload.checkout_request_id);
+});
+
 test('clock step-back retains the saved retry wait and frozen request without an early POST',async t=>{
   t.mock.timers.enable({apis:['Date'],now:10000});
   const storage=storageFixture();let posts=0;
