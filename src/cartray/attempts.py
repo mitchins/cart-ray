@@ -12,6 +12,13 @@ from uuid import uuid4
 from .errors import CheckoutInProgress, SettlementInconsistency
 
 
+def customer_request(order_id, admission):
+    from .checkout_email_policy import validate_admission
+    validate_admission(admission)
+    return json.dumps({"idempotency_key": f"cartray-customer-v1:{order_id}",
+                       "form": {"email": json.loads(admission)["email"]}}, sort_keys=True, separators=(",", ":"))
+
+
 @dataclass(frozen=True)
 class PreparedAttempt:
     attempt_id: str
@@ -53,6 +60,8 @@ class PreparedAttempt:
                 or any(type(quantity) is not int for _, quantity in spec.line_items)
                 or spec.line_items != tuple((item.stripe_price_id, item.quantity) for item in order.items)
                 or spec.invoice_creation_enabled != order.invoice_creation_enabled
+                or spec.email_admission_json != order.email_admission_json
+                or (order.email_admission_json is not None and spec.customer_id is None)
                 or spec.invoice_policy_json != order.invoice_policy_json or value.get("form") != expected_form):
             raise ValueError("preparation does not match immutable order")
 
@@ -75,6 +84,48 @@ class AttemptLedger:
 
     def _fence_time(self, now):
         return max(now, int(self.clock())) if self.clock is not None else now
+
+    async def customer_preparation(self, order):
+        row = await self._read("SELECT * FROM checkout_customer_preparations WHERE order_id=?", order.order_id)
+        if row is None or row["request_json"] != customer_request(order.order_id, order.email_admission_json):
+            raise SettlementInconsistency("no matching positive Customer preparation")
+        return row
+
+    async def customer_binding(self, order_id):
+        row = await self._read("SELECT customer_id FROM checkout_customer_bindings WHERE order_id=?", order_id)
+        return row["customer_id"] if row else None
+
+    async def bind_customer(self, order, customer_id):
+        await self.customer_preparation(order)
+        await self._write("INSERT OR IGNORE INTO checkout_customer_bindings(order_id,customer_id) VALUES (?,?)",
+                          order.order_id, customer_id)
+        if await self.customer_binding(order.order_id) != customer_id:
+            raise SettlementInconsistency("checkout Customer changed")
+
+    async def prepare_customer_session(self, order, prepared, *, now):
+        marker = await self.customer_preparation(order)
+        shell = await self._read("SELECT * FROM checkout_sessions WHERE order_id=?", order.order_id)
+        prepared.validate_order(order, shell["projection_nonce"])
+        spec = json.loads(prepared.spec_json)["spec"]
+        if spec["customer_id"] != await self.customer_binding(order.order_id):
+            raise SettlementInconsistency("prepared Customer binding mismatch")
+        sql, args = prepared.insertion(order.order_id, now)
+        sql = sql.replace("VALUES (", "SELECT ").rstrip().removesuffix(")")
+        sql += """ WHERE EXISTS (SELECT 1 FROM checkout_customer_preparations WHERE order_id=? AND request_json=?)
+            AND EXISTS (SELECT 1 FROM checkout_customer_bindings WHERE order_id=? AND customer_id=?)
+            AND EXISTS (SELECT 1 FROM checkout_sessions WHERE order_id=? AND state='creating'
+                AND external_session_id IS NULL AND redirect_url IS NULL AND projection_nonce=?)
+            AND NOT EXISTS (SELECT 1 FROM checkout_creation_attempts WHERE order_id=?)"""
+        try:
+            await self._write(sql, *args, order.order_id, marker["request_json"], order.order_id, spec["customer_id"],
+                              order.order_id, shell["projection_nonce"], order.order_id)
+        except Exception:
+            if await self.load(order.order_id) is None:
+                raise
+        winner = await self.load(order.order_id)
+        if winner is None:
+            raise SettlementInconsistency("Session preparation was not persisted")
+        return winner
 
     async def _read(self, sql, *args):
         if hasattr(self.store, "connection"):

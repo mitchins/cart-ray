@@ -58,6 +58,7 @@ class CheckoutRequest:
     review_invitation_opt_in: bool = False
     review_invitation_wording_version: str = REVIEW_INVITATION_WORDING_VERSION
     browser_challenge: str | None = None
+    email: str | None = None
 
     def __post_init__(self):
         if self.browser_challenge is not None:
@@ -71,7 +72,7 @@ class CheckoutRequest:
         if not isinstance(payload, dict):
             raise CheckoutValidationError("checkout request must be a JSON object")
         allowed = {"checkout_request_id", "manifest_version", "items", "review_invitation_opt_in",
-                   "review_invitation_wording_version", "browser_challenge"}
+                   "review_invitation_wording_version", "browser_challenge", "email"}
         unknown = set(payload) - allowed
         if unknown:
             raise CheckoutValidationError(f"unsupported checkout fields: {sorted(unknown)!r}")
@@ -103,6 +104,7 @@ class CheckoutRequest:
                 items=items,
                 review_invitation_opt_in=opt_in, review_invitation_wording_version=wording,
                 browser_challenge=payload.get("browser_challenge"),
+                email=payload.get("email"),
             )
         except (KeyError, TypeError) as error:
             raise CheckoutValidationError("invalid checkout request") from error
@@ -134,8 +136,12 @@ class CheckoutOrder:
     review_invitation_default_selected: bool = False
     invoice_creation_enabled: bool = False
     invoice_policy_json: str | None = None
+    email_admission_json: str | None = None
 
     def __post_init__(self) -> None:
+        if self.email_admission_json is not None:
+            from .checkout_email_policy import validate_admission
+            validate_admission(self.email_admission_json)
         if type(self.invoice_creation_enabled) is not bool:
             raise CheckoutValidationError("invoice_creation_enabled must be a bool")
         if self.invoice_policy_json is not None:
@@ -156,8 +162,18 @@ class CheckoutSpec:
     # Internal preparation only; activation requires a separate merchant-policy gate.
     invoice_creation_enabled: bool = False
     invoice_policy_json: str | None = None
+    email_admission_json: str | None = None
+    customer_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.email_admission_json is not None:
+            from .checkout_email_policy import validate_admission
+            validate_admission(self.email_admission_json)
+        if self.customer_id is not None and (
+            self.email_admission_json is None or not isinstance(self.customer_id, str)
+            or not re.fullmatch(r"cus_[A-Za-z0-9]+", self.customer_id)
+        ):
+            raise CheckoutValidationError("invalid bound checkout Customer")
         if type(self.invoice_creation_enabled) is not bool:
             raise CheckoutValidationError("invoice_creation_enabled must be a bool")
         if self.invoice_policy_json is not None:

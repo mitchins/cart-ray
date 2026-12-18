@@ -310,6 +310,12 @@ def secret_bindings(installation, role):
         result["CARTRAY_ORDER_ACCESS_KEY"] = vault["order_access"]
         result.update(resource_config_bindings(credentials["fulfilment_resources"]))
     if role == "source":
+        if installation.config.get("checkout_email_policy") is not None:
+            from cartray.checkout_email_policy import CheckoutEmailPolicy
+
+            policy = json.dumps(installation.config["checkout_email_policy"], separators=(",", ":"))
+            CheckoutEmailPolicy.from_json(policy)
+            result["CARTRAY_CHECKOUT_EMAIL_POLICY"] = policy
         result.update(
             STRIPE_API_KEY=credentials["stripe_test_key"],
             STRIPE_WEBHOOK_SECRET=vault["webhook_secret"],

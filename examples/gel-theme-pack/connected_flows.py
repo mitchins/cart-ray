@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -134,6 +135,11 @@ def install(
         "reviewInvitationsEnabled": False,
     }
     api = json.dumps(api_origin, ensure_ascii=True) if api_origin else "location.origin"
+    required = os.environ.get('CARTRAY_CHECKOUT_EMAIL_REQUIRED', 'false')
+    if required not in ('true', 'false'):
+        raise ValueError('CARTRAY_CHECKOUT_EMAIL_REQUIRED must be true or false')
+    if required == 'true':
+        storefront['checkoutEmailRequired'] = True
     if order_access_presentation is not None:
         from cartray.order_access_presentation import validate_order_presentation
         storefront['orderAccessPresentation'] = validate_order_presentation(order_access_presentation)

@@ -249,7 +249,7 @@ def migrated(tmp_path):
 def test_shared_real_sqlite_migration_chains_resume_without_reapplication(tmp_path):
     installation, cloud = migrated(tmp_path)
     first = installation.migrate()
-    assert first == {"commerce": 14, "subscriber": 2, "reviews": 34, "context": 2}
+    assert first == {"commerce": 15, "subscriber": 2, "reviews": 34, "context": 2}
     assert cloud.query(installation.db("commerce"),
                        "SELECT count(*) AS count FROM checkout_creation_attempts") == [{"count": 0}]
     assert cloud.query(installation.db("commerce"),
@@ -338,7 +338,7 @@ def test_shared_bindings_and_namespace_tampering_fail_closed(tmp_path):
     installation.migrate()
     assert len(cloud.databases) == 1
     assert {installation.db(role) for role in ("commerce", "reviews", "context")} == {"commerce-id"}
-    assert len(cloud.query("commerce-id", "SELECT * FROM cartray_operator_migrations")) == 52
+    assert len(cloud.query("commerce-id", "SELECT * FROM cartray_operator_migrations")) == 53
     cloud.query("commerce-id", "INSERT INTO cartray_operator_migrations VALUES ('unknown',1,'unknown','bad')")
     with pytest.raises(ValueError, match="namespace"):
         installation.migrate()

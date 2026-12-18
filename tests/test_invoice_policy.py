@@ -280,6 +280,7 @@ def test_0011_orders_migrate_off_under_enabled_service(fixture_catalogue, kind, 
         conn.executescript((MIGRATIONS / "0012_checkout_invoice_policy.sql").read_text())
         conn.executescript((MIGRATIONS / "0013_checkout_invoice_snapshot.sql").read_text())
         conn.executescript((MIGRATIONS / "0014_checkout_creation_attempts.sql").read_text())
+        conn.executescript((MIGRATIONS / "0015_checkout_email_admission.sql").read_text())
     store = D1OrderStore(db) if kind == "d1" else SqliteOrderStore(conn)
     gateway = RecordingGateway()
     service = CheckoutService(fixture_catalogue, store, gateway, invoice_creation_enabled=True)

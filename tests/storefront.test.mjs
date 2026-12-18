@@ -36,6 +36,43 @@ function memoryStorage() {
   };
 }
 
+test('runtime email admission boolean and private transient payload retry', async () => {
+  const configuration = {checkoutEnabled:true, apiBaseUrl:'https://email.synthetic.invalid'};
+  await loadCatalogue(configuration, async () => ({ok:true,json:async () => ({checkout_email_required:true})}));
+  assert.equal(configuration.checkoutEmailRequired, true);
+  const storage = memoryStorage();
+  const payloads = [];
+  const options = {configuration, catalogueVersion:'sha256:synthetic',cart:new Map([['TEST-FREE',1]]),
+    revision:1,requestId:'email_synthetic_retry',storage,email:'buyer+tag@example.com',
+    fetchImpl:async (_url, init) => {
+      payloads.push(JSON.parse(init.body));
+      throw new Error('ambiguous response');
+    }};
+  {
+    await assert.rejects(createCheckoutAndStorePending(options));
+    await assert.rejects(createCheckoutAndStorePending(options));
+    assert.equal(payloads.length, 2);
+    assert.equal(payloads[0].email, 'buyer+tag@example.com');
+    assert.deepEqual(payloads[0], payloads[1]);
+    await assert.rejects(createCheckoutAndStorePending({...options, email:'changed@example.com'}), /original email/);
+    const saved = storage.getItem('cartray.browser-attempt.v1:https%3A%2F%2Femail.synthetic.invalid');
+    assert.ok(saved);
+    assert.ok(!saved.includes('buyer') && !saved.includes('email"'));
+  }
+});
+
+test('native and GEL email fields are inline labelled and delegated without browser prompts', async () => {
+  const native = await readFile(new URL('../storefront/app.js', import.meta.url), 'utf8');
+  const gel = await readFile(new URL('../examples/gel-theme-pack/src/app.mjs', import.meta.url), 'utf8');
+  const adapter = await readFile(new URL('../examples/gel-theme-pack/src/cartray-adapter.mjs', import.meta.url), 'utf8');
+  for (const source of [native, gel]) {
+    assert.ok(source.includes("textContent = 'Email address'") || source.includes("textContent='Email address'"));
+    assert.ok(source.includes('reportValidity()'));
+    assert.ok(!source.includes('prompt(') && !source.includes('prompt?.('));
+  }
+  assert.ok(adapter.includes('configuration:source,email,'));
+});
+
 const confirmedReceipt = { currency: "aud", items: [
   { product_key: "ORIGINAL-PURCHASE", quantity: 2, unit_amount_minor: 1250 },
   { product_key: "FREE-PURCHASE", quantity: 1, unit_amount_minor: 0 },

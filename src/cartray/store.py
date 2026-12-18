@@ -21,6 +21,25 @@ from .models import (
 REVIEW_INVITATION_WORDING = "I'm happy to receive invitations to review products I purchase."
 
 
+def _validate_customer_preparation(order, preparation, session_attempt):
+    from .attempts import customer_request
+    if order.email_admission_json is not None:
+        if session_attempt is not None or preparation != customer_request(order.order_id, order.email_admission_json):
+            raise ValueError("admitted order requires positive Customer preparation before Session preparation")
+    elif preparation is not None:
+        raise ValueError("Customer preparation requires admitted order")
+
+
+async def _reject_unprepared_attachment(store, order_id):
+    from .attempts import AttemptLedger
+    ledger = AttemptLedger(store)
+    marked = await ledger._read("""SELECT order_id FROM orders WHERE order_id=? AND
+        (email_admission_json IS NOT NULL OR EXISTS
+            (SELECT 1 FROM checkout_customer_preparations p WHERE p.order_id=orders.order_id))""", order_id)
+    if marked is not None and await ledger.load(order_id) is None:
+        raise CheckoutInProgress("admitted checkout requires a fenced Session attempt")
+
+
 def review_invitation_disclosure(*, version=REVIEW_INVITATION_WORDING_VERSION):
     historical = {
         'review-invitation-v1': 'Email me one request to review my purchase.',
@@ -235,6 +254,29 @@ END;
 
 SCHEMA += ATTEMPT_SCHEMA
 
+CUSTOMER_SCHEMA = """
+CREATE TRIGGER IF NOT EXISTS orders_email_admission_immutable
+BEFORE UPDATE OF email_admission_json ON orders
+WHEN NEW.email_admission_json IS NOT OLD.email_admission_json
+BEGIN SELECT RAISE(ABORT, 'email admission is immutable'); END;
+CREATE TABLE IF NOT EXISTS checkout_customer_preparations (
+  order_id TEXT PRIMARY KEY REFERENCES orders(order_id),
+  request_json TEXT NOT NULL CHECK(json_valid(request_json)),
+  prepared_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS checkout_customer_preparation_no_update BEFORE UPDATE ON checkout_customer_preparations
+BEGIN SELECT RAISE(ABORT, 'checkout customer preparation immutable'); END;
+CREATE TRIGGER IF NOT EXISTS checkout_customer_preparation_no_delete BEFORE DELETE ON checkout_customer_preparations
+BEGIN SELECT RAISE(ABORT, 'checkout customer preparation immutable'); END;
+CREATE TABLE IF NOT EXISTS checkout_customer_bindings (
+  order_id TEXT PRIMARY KEY REFERENCES checkout_customer_preparations(order_id), customer_id TEXT NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS checkout_customer_binding_no_update BEFORE UPDATE ON checkout_customer_bindings
+BEGIN SELECT RAISE(ABORT, 'checkout customer binding immutable'); END;
+CREATE TRIGGER IF NOT EXISTS checkout_customer_binding_no_delete BEFORE DELETE ON checkout_customer_bindings
+BEGIN SELECT RAISE(ABORT, 'checkout customer binding immutable'); END;
+"""
+
 @dataclass(frozen=True)
 class CheckoutStart:
     order_id: str
@@ -267,6 +309,7 @@ class SettlementRejection(StrEnum):
 
     SESSION = "session_rejected"
     PROJECTION = "projection_rejected"
+    EMAIL_ADMISSION = "email_admission_mismatch"
     ORDER_CONTEXT = "order_context_rejected"
     RECONCILIATION = "reconciliation_rejected"
     PREDICATE = "settlement_predicate_rejected"
@@ -281,6 +324,18 @@ class SqliteOrderStore:
         self.connection.row_factory = sqlite3.Row
         self.lease_seconds = lease_seconds
         self.connection.executescript(SCHEMA)
+        if "email_admission_json" not in {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")
+        }:
+            try:
+                self.connection.execute("ALTER TABLE orders ADD COLUMN email_admission_json TEXT "
+                                        "CHECK(email_admission_json IS NULL OR json_valid(email_admission_json))")
+            except sqlite3.OperationalError:
+                if "email_admission_json" not in {
+                    row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")
+                }:
+                    raise
+        self.connection.executescript(CUSTOMER_SCHEMA)
         order_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")}
         if "invoice_creation_enabled" not in order_columns:
             try:
@@ -333,14 +388,16 @@ class SqliteOrderStore:
         return cls(sqlite3.connect(":memory:"), lease_seconds=lease_seconds)
 
     async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None,
-                            prepared_attempt=None) -> CheckoutStart:
+                            prepared_attempt=None, customer_preparation=None) -> CheckoutStart:
         try:
-            return await self._start_or_load(order, nonce=nonce, now=now, prepared_attempt=prepared_attempt)
+            return await self._start_or_load(order, nonce=nonce, now=now, prepared_attempt=prepared_attempt,
+                                             customer_preparation=customer_preparation)
         except sqlite3.IntegrityError:
             winner = await self.find_order_by_request(order.checkout_request_id, order.request_fingerprint)
             if winner is None:
                 raise
-            return await self._start_or_load(winner, nonce=nonce, now=now, prepared_attempt=prepared_attempt)
+            return await self._start_or_load(winner, nonce=nonce, now=now, prepared_attempt=prepared_attempt,
+                                             customer_preparation=customer_preparation)
 
     async def browser_handover_context(self, order_id):
         return self.connection.execute("""SELECT o.order_id,o.request_fingerprint,o.created_at,
@@ -348,7 +405,7 @@ class SqliteOrderStore:
             WHERE o.order_id=?""", (order_id,)).fetchone()
 
     async def _start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None,
-                             prepared_attempt=None) -> CheckoutStart:
+                             prepared_attempt=None, customer_preparation=None) -> CheckoutStart:
         now = int(time.time()) if now is None else now
         with self.connection:
             row = self.connection.execute(
@@ -366,7 +423,7 @@ class SqliteOrderStore:
                 )
                 if redirect:
                     return CheckoutStart(row["order_id"], False, row["state"], row["projection_nonce"], redirect)
-                if prepared_attempt is not None:
+                if prepared_attempt is not None or customer_preparation is not None:
                     return CheckoutStart(row["order_id"], False, row["state"], row["projection_nonce"], None)
                 if row["lease_expires_at"] is not None and row["lease_expires_at"] > now:
                     raise CheckoutInProgress("checkout creation is already in progress")
@@ -374,11 +431,13 @@ class SqliteOrderStore:
 
             if prepared_attempt is not None:
                 prepared_attempt.validate_order(order, nonce)
+            _validate_customer_preparation(order, customer_preparation, prepared_attempt)
             self.connection.execute(
                 """INSERT INTO orders
                    (order_id, checkout_request_id, request_fingerprint, manifest_version, items_digest,
-                    currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json,
+                    email_admission_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     order.order_id,
                     order.checkout_request_id,
@@ -390,6 +449,7 @@ class SqliteOrderStore:
                     now,
                     int(order.invoice_creation_enabled),
                     order.invoice_policy_json,
+                    order.email_admission_json,
                 ),
             )
             self.connection.executemany(
@@ -446,10 +506,14 @@ class SqliteOrderStore:
             if prepared_attempt is not None:
                 sql, args = prepared_attempt.insertion(order.order_id, now)
                 self.connection.execute(sql, args)
+            if customer_preparation is not None:
+                self.connection.execute("INSERT INTO checkout_customer_preparations VALUES (?,?,?)",
+                                        (order.order_id, customer_preparation, now))
             return CheckoutStart(order.order_id, True, "creating", nonce, None)
 
     async def attach_redirect(self, order_id: str, redirect: CheckoutRedirect, *, now: int | None = None,
                               attempt=None) -> None:
+        await _reject_unprepared_attachment(self, order_id)
         now = int(time.time()) if now is None else now
         with self.connection:
             updated = self.connection.execute(
@@ -458,7 +522,11 @@ class SqliteOrderStore:
                        lease_expires_at = NULL, updated_at = ?
                    WHERE order_id = ? AND redirect_url IS NULL AND settlement_state='pending'
                    AND (external_session_id IS NULL OR external_session_id=?)
-                   AND (NOT EXISTS (SELECT 1 FROM checkout_creation_attempts WHERE order_id=checkout_sessions.order_id)
+                   AND ((NOT EXISTS (SELECT 1 FROM checkout_creation_attempts WHERE order_id=checkout_sessions.order_id)
+                       AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.order_id=checkout_sessions.order_id
+                           AND o.email_admission_json IS NOT NULL)
+                       AND NOT EXISTS (SELECT 1 FROM checkout_customer_preparations p
+                           WHERE p.order_id=checkout_sessions.order_id))
                        OR EXISTS (SELECT 1 FROM checkout_creation_attempts a
                        WHERE a.order_id=checkout_sessions.order_id AND a.attempt_id=? AND a.phase='sealed'
                        AND checkout_sessions.state='sealed' AND checkout_sessions.external_session_id=a.session_id
@@ -522,6 +590,7 @@ class SqliteOrderStore:
             subtotal_minor=order["subtotal_minor"],
             invoice_creation_enabled=bool(order["invoice_creation_enabled"]),
             invoice_policy_json=order["invoice_policy_json"],
+            email_admission_json=order["email_admission_json"],
         )
 
     def order_items(self, order_id: str) -> list[sqlite3.Row]:
@@ -1004,13 +1073,13 @@ class D1OrderStore:
             WHERE o.order_id=?""", order_id)
 
     async def start_or_load(self, order: CheckoutOrder, *, nonce: str, now: int | None = None,
-                            prepared_attempt=None) -> CheckoutStart:
+                            prepared_attempt=None, customer_preparation=None) -> CheckoutStart:
         now = int(time.time()) if now is None else now
         existing = await self._checkout_start(order.checkout_request_id, order.request_fingerprint)
         if existing is not None:
             if existing.redirect is not None:
                 return existing
-            if prepared_attempt is not None:
+            if prepared_attempt is not None or customer_preparation is not None:
                 return existing
             if existing.state == "creating" and await self._lease_is_current(existing.order_id, now):
                 raise CheckoutInProgress("checkout creation is already in progress")
@@ -1018,11 +1087,12 @@ class D1OrderStore:
 
         if prepared_attempt is not None:
             prepared_attempt.validate_order(order, nonce)
+        _validate_customer_preparation(order, customer_preparation, prepared_attempt)
         statements = [
             self.database.prepare(
                 "INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
-                "items_digest, currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "items_digest, currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json, "
+                "email_admission_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ).bind(
                 order.order_id,
                 order.checkout_request_id,
@@ -1034,6 +1104,7 @@ class D1OrderStore:
                 now,
                 int(order.invoice_creation_enabled),
                 order.invoice_policy_json,
+                order.email_admission_json,
             )
         ]
         statements.extend(
@@ -1064,6 +1135,9 @@ class D1OrderStore:
         if prepared_attempt is not None:
             sql, args = prepared_attempt.insertion(order.order_id, now)
             statements.append(self.database.prepare(sql).bind(*args))
+        if customer_preparation is not None:
+            statements.append(self.database.prepare("INSERT INTO checkout_customer_preparations VALUES (?,?,?)").bind(
+                order.order_id, customer_preparation, now))
         try:
             if order.review_invitation_policy_enabled:
                 wording_version, wording = review_invitation_disclosure(
@@ -1102,13 +1176,18 @@ class D1OrderStore:
 
     async def attach_redirect(self, order_id: str, redirect: CheckoutRedirect, *, now: int | None = None,
                               attempt=None) -> None:
+        await _reject_unprepared_attachment(self, order_id)
         now = int(time.time()) if now is None else now
         updated = await (
             self.database.prepare(
                 """UPDATE checkout_sessions SET state = 'redirect_issued', external_session_id = ?, redirect_url = ?,
                lease_expires_at = NULL, updated_at = ? WHERE order_id = ? AND redirect_url IS NULL
                AND settlement_state='pending' AND (external_session_id IS NULL OR external_session_id=?)
-               AND (NOT EXISTS (SELECT 1 FROM checkout_creation_attempts WHERE order_id=checkout_sessions.order_id)
+               AND ((NOT EXISTS (SELECT 1 FROM checkout_creation_attempts WHERE order_id=checkout_sessions.order_id)
+                   AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.order_id=checkout_sessions.order_id
+                       AND o.email_admission_json IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM checkout_customer_preparations p
+                       WHERE p.order_id=checkout_sessions.order_id))
                    OR EXISTS (SELECT 1 FROM checkout_creation_attempts a
                    WHERE a.order_id=checkout_sessions.order_id AND a.attempt_id=? AND a.phase='sealed'
                    AND checkout_sessions.state='sealed' AND checkout_sessions.external_session_id=a.session_id
@@ -1759,6 +1838,7 @@ class D1OrderStore:
             subtotal_minor=order["subtotal_minor"],
             invoice_creation_enabled=bool(order["invoice_creation_enabled"]),
             invoice_policy_json=order["invoice_policy_json"],
+            email_admission_json=order["email_admission_json"],
         )
 
     async def _checkout_start(self, request_id: str, fingerprint: str) -> CheckoutStart | None:

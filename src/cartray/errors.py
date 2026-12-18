@@ -10,6 +10,10 @@ class CheckoutValidationError(CartRayError):
     pass
 
 
+class CheckoutEmailAdmissionError(CheckoutValidationError):
+    """Buyer email rejected before an order is admitted."""
+
+
 class CheckoutProviderPolicyRejected(CheckoutValidationError):
     """Definitive merchant/provider policy mismatch, not invalid buyer input."""
 
@@ -37,3 +41,7 @@ class WebhookValidationError(CartRayError):
 
 class SettlementInconsistency(CartRayError):
     pass
+
+
+class EmailAdmissionMismatch(SettlementInconsistency):
+    """Authoritative provider email differs from frozen admission."""

@@ -267,6 +267,7 @@ class StripeCheckoutSession:
     currency: str
     metadata: Mapping[str, str]
     line_items: tuple[StripeLineItem, ...]
+    customer_details_email: object = None
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,8 @@ class StripeCheckoutSessionRetriever:
             currency,
             metadata,
             line_items,
+            session.get("customer_details", {}).get("email")
+                if isinstance(session.get("customer_details"), dict) else None,
         )
 
     async def _line_items(self, session_id: str) -> tuple[StripeLineItem, ...]:
@@ -437,4 +440,12 @@ def _checkout_session_form(spec: CheckoutSpec) -> dict[str, str]:
         form["invoice_creation[enabled]"] = "true"
     if spec.invoice_policy_json is not None:
         form.update(InvoicePolicy.from_json(spec.invoice_policy_json).stripe_fields(len(spec.line_items)))
+    if spec.email_admission_json is not None:
+        if spec.customer_id is None:
+            raise CheckoutValidationError("Session preparation requires a bound Customer")
+        form["customer"] = spec.customer_id
+        form.pop("customer_creation", None)
+        if spec.invoice_creation_enabled:
+            form["customer_update[address]"] = "auto"
+            form["customer_update[name]"] = "auto"
     return form

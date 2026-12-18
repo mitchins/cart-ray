@@ -55,7 +55,13 @@ def _configuration(mode: str) -> dict[str, object]:
         or parsed.fragment
     ):
         raise ValueError("CARTRAY_STOREFRONT_API_BASE_URL must be an absolute https URL")
-    return {"checkoutEnabled": True, "apiBaseUrl": api_base_url.rstrip("/"), "previewCatalogue": None}
+    config = {"checkoutEnabled": True, "apiBaseUrl": api_base_url.rstrip("/"), "previewCatalogue": None}
+    required = os.environ.get('CARTRAY_CHECKOUT_EMAIL_REQUIRED', 'false')
+    if required not in ('true', 'false'):
+        raise ValueError('CARTRAY_CHECKOUT_EMAIL_REQUIRED must be true or false')
+    if required == 'true':
+        config['checkoutEmailRequired'] = True
+    return config
 
 
 def _selected_profile(mode: str) -> CatalogueProfile:

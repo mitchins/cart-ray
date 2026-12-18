@@ -5,7 +5,7 @@ const h=value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').
 const $=(s,root=document)=>root.querySelector(s);
 const $$=(s,root=document)=>[...root.querySelectorAll(s)];
 const icon=(name)=>({bag:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M5 7h14l1 14H4L5 7ZM9 8V6a3 3 0 0 1 6 0v2"/></svg>',check:'<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>',lock:'<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>'}[name]||'');
-let adapter;let toastTimer;let selectedProduct;let busy=false;
+let adapter;let toastTimer;let selectedProduct;let busy=false;let checkoutEmail='';
 const base=config?.base;
 const url=path=>base+path;
 const catalogueUrl=()=>config.cataloguePath ? base+config.cataloguePath.replace(/^\//,'') : url('shop/');
@@ -57,28 +57,39 @@ function renderCheckoutProgress(){
   if(target){if(target!==checkout)target.tabIndex=-1;target.focus();}
 }
 function bindCheckout(){
+  let emailInput;
+  if(adapter.emailRequired){
+    const label=document.createElement('label');label.className='field';label.textContent='Email address';
+    emailInput=document.createElement('input');emailInput.type='email';emailInput.name='email';
+    emailInput.autocomplete='email';emailInput.required=true;emailInput.value=checkoutEmail;
+    emailInput.addEventListener('input',()=>{checkoutEmail=emailInput.value;});
+    label.append(emailInput);$('#checkout').before(label);
+  }
   $('#checkout').addEventListener('click',async()=>{
+    if(emailInput&&!emailInput.reportValidity())return;
+    if(emailInput)checkoutEmail=emailInput.value;
     if(busy)return; busy=true;$('#checkout').disabled=true;
     try{
-      const next=adapter.checkout();
+      const next=adapter.emailRequired?adapter.checkout({email:checkoutEmail}):adapter.checkout();
       if(!adapter.preview){message('Checking checkout…');renderCheckoutProgress();}
       location.assign(await next);
     }catch(error){
       let failure=error;
       if(error.receiptOnlyAvailable&&typeof error.attemptRequestId==='string' && globalThis.confirm?.('Browser access cannot be saved. Continue with receipt-only checkout?')){
         try{
-          const next=adapter.checkout({receiptOnly:true,expectedAttemptId:error.attemptRequestId});
+          const next=adapter.checkout({receiptOnly:true,expectedAttemptId:error.attemptRequestId,
+            ...(adapter.emailRequired?{email:checkoutEmail}:{})});
           message('Checking checkout…');renderCheckoutProgress();location.assign(await next);return;
         }catch(retryError){failure=retryError;}
       }
       message(failure.cartStateUnknown?'Saved cart could not be read. Restore browser storage access and retry.':
-        failure.storageRecoveryRequired?(failure.message||'Browser checkout state is unavailable. Restore browser storage access and retry.'):
+        failure.storageRecoveryRequired||failure.checkoutEmailValidation||failure.checkoutCode==='email_admission'?(failure.message||'Browser checkout state is unavailable. Restore browser storage access and retry.'):
         failure.cartReviewRequired?'Cart quantities have changed. Review your cart before continuing to payment.':
         failure.receiptRecoveryRequired?'Checkout has changed. Review the checkout action before continuing.':
         adapter.checkoutRecovery?adapter.checkoutRecovery.message:
         adapter.attemptPending?'Checkout is currently unavailable. Retry checks the previous checkout.':'Checkout is currently unavailable. Your cart is still here. Please try again.',true);
       renderCheckoutProgress();
-      if(failure.storageRecoveryRequired)message(failure.message,true);
+      if(failure.storageRecoveryRequired||failure.checkoutEmailValidation)message(failure.message,true);
     }finally{busy=false;}
   });
 }
