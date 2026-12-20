@@ -109,6 +109,12 @@ function readBrowserAttempt(configuration, storage) {
   try { raw = storage?.getItem(key); } catch {
     const error = new Error("Browser checkout state could not be read. Retry when storage is available.");
     error.storageRecoveryRequired = true;
+    const cached = attemptsFor(storage).get(key);
+    if (!cached?.checkout && checkoutNeedsStoreHelp(cached?.recovery)) {
+      error.recovery = savedRecovery(cached.recovery);
+      error.message = checkoutRecoveryMessage(error.recovery);
+      Object.assign(error, error.recovery);
+    }
     throw error;
   }
   let attempt = attemptsFor(storage).get(key);
@@ -136,6 +142,7 @@ function readBrowserAttempt(configuration, storage) {
       const durableRecovery = savedRecovery(saved.recovery, attempt);
       if (attempt.recovery !== undefined || saved.recovery !== undefined) {
         if (checkoutNeedsStoreHelp(durableRecovery)) attempt.recovery = durableRecovery;
+        else if (uncertainStorageAttempts.has(attempt) && checkoutNeedsStoreHelp(localRecovery)) attempt.recovery = localRecovery;
         else attempt.recovery = (localRecovery.retryAt ?? 0) > Date.now() && (localRecovery.retryAt ?? 0) > (durableRecovery.retryAt ?? 0)
           ? localRecovery : (durableRecovery.retryAt ?? 0) > Date.now() ? durableRecovery
             : uncertainStorageAttempts.has(attempt) ? localRecovery : durableRecovery;
@@ -959,14 +966,15 @@ async function boot() {
       pendingRequestId = attempt?.payload.checkout_request_id;
       recovery = attempt?.recovery;
       if (attempt && reviewInvitationOptIn) reviewInvitationOptIn.checked = attempt.payload.review_invitation_opt_in === true;
-    } catch {
+    } catch (error) {
       attemptPending = true;
       attemptReadUnknown = true;
+      if (checkoutNeedsStoreHelp(error.recovery)) recovery = error.recovery;
     }
   }
 
   function recoveryMessage() {
-    if (attemptReadUnknown) return "Browser checkout state could not be read. Restore browser storage access and reload before retrying.";
+    if (attemptReadUnknown && !checkoutNeedsStoreHelp(recovery)) return "Browser checkout state could not be read. Restore browser storage access and reload before retrying.";
     if (recovery) return checkoutRecoveryMessage(recovery);
     return "A previous checkout may still be open. Select Resume checkout to retry the same request.";
   }

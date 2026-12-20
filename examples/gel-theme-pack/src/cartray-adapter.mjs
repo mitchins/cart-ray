@@ -20,6 +20,7 @@ export async function createAdapter(config) {
   const attemptKey='cartray.checkout-attempt.v1';
   let attempt=null;
   let attemptReadUnknown=false;
+  let assistanceRecovery=null;
   // Reading the attempt again does not establish which saved cart is current.
   let cartRecoveryPending=false;
   const validAttempt = value => value && typeof value.requestId==='string' && /^checkout_[a-f0-9]{32}$/.test(value.requestId)
@@ -51,24 +52,25 @@ export async function createAdapter(config) {
       return storage.getItem(attemptKey)===null;
     }catch{return false;}
   }
-  function markUnknownState(target){
+  function markUnknownState(target,error){
     attemptReadUnknown=true;cartRecoveryPending=true;
+    if(checkoutNeedsStoreHelp(error?.recovery))assistanceRecovery=error.recovery;
     if(target)target.attemptPending=true;
   }
   function refreshAttemptState(target){
     try{
-      attempt=restoreAttempt();attemptReadUnknown=false;target.attemptPending=Boolean(attempt);
+      attempt=restoreAttempt();attemptReadUnknown=false;assistanceRecovery=null;target.attemptPending=Boolean(attempt);
       if(attempt)target.state.permission=attempt.permission;
-    }catch(error){markUnknownState(target);throw error;}
+    }catch(error){markUnknownState(target,error);throw error;}
   }
-  try{attempt=restoreAttempt();}catch{markUnknownState();}
+  try{attempt=restoreAttempt();}catch(error){markUnknownState(undefined,error);}
   let knownSession=null;
   if(!attemptReadUnknown){
     try{
       knownSession=await reconcileBrowserAttempt(source,storage);
       if(knownSession?.state==='expired')releaseLegacyAttempt(knownSession.requestId);
       attempt=restoreAttempt();
-    }catch{markUnknownState();}
+    }catch(error){markUnknownState(undefined,error);}
   }
   const params=new URLSearchParams(location.search);
   const local=new Map(config.catalogue.products.map(p=>[p.product_key,p]));
@@ -114,7 +116,7 @@ export async function createAdapter(config) {
     checkoutLocked:params.get('checkout')==='complete',
     attemptPending:Boolean(attempt)||attemptReadUnknown,
     get cartRecoveryPending(){return cartRecoveryPending;},
-    get checkoutRecovery(){return attempt?.recovery?{message:checkoutRecoveryMessage(attempt.recovery),retryAt:attempt.recovery.retryAt,requiresStoreHelp:checkoutNeedsStoreHelp(attempt.recovery)}:null;},
+    get checkoutRecovery(){const recovery=assistanceRecovery??attempt?.recovery;return recovery?{message:checkoutRecoveryMessage(recovery),retryAt:recovery.retryAt,requiresStoreHelp:checkoutNeedsStoreHelp(recovery)}:null;},
     getCart(){return products.filter(p=>cart.has(p.product_key)).map(p=>({...p,quantity:cart.get(p.product_key)}));},
     count(){return this.getCart().reduce((n,p)=>n+p.quantity,0);},
     subtotal(){return this.getCart().reduce((n,p)=>n+p.quantity*p.amount_minor,0);},

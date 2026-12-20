@@ -54,6 +54,8 @@ const customerHelp = {
 
 function assertCustomerHelp(error) {
   assert.deepEqual(error.recovery, customerHelp);
+  assert.equal(error.code, customerHelp.code);
+  assert.equal(error.attempt_state, customerHelp.attempt_state);
   assert.match(error.message, /Contact the store/);
   assert.doesNotMatch(error.message, /saved|resume|try again|new checkout/i);
   assert.equal(error.preserve_attempt, true);
@@ -114,6 +116,98 @@ for (const mode of ['throw', 'silent']) for (const repeatFailure of [false, true
     assert.equal(bodies.length, 1);
   });
 }
+
+for (const scenario of ['clock rollback', 'newer tab']) {
+  test(`unsaved Customer assistance outranks active cooldown after ${scenario}`, async t => {
+    t.mock.timers.enable({apis: ['Date'], now: 1000});
+    const storage = storageFixture(), write = storage.setItem, bodies = [];
+    const cooldown = {code: 'checkout_retryable_pre_submission', attempt_state: 'prepared',
+      preserve_attempt: true, retryable: true, retry_after_seconds: 2};
+    const request = (client, recovery) => client(options(storage, {fetchImpl: async (_url, req) => {
+      bodies.push(req.body);
+      return {ok: false, status: recovery.retryable ? 503 : 409, json: async () => ({...recovery})};
+    }}));
+    if (scenario === 'clock rollback') {
+      await assert.rejects(request(createCheckoutAndStorePending, cooldown), {code: cooldown.code});
+      t.mock.timers.setTime(3100);
+    }
+    storage.setItem = (key, value) => {
+      if (key === attemptKey && JSON.parse(value).recovery?.code === customerHelp.code) throw Error('blocked');
+      write(key, value);
+    };
+    await assert.rejects(request(createCheckoutAndStorePending, customerHelp), error => {
+      assertCustomerHelp(error);
+      return error.storageRecoveryRequired === true;
+    });
+    storage.setItem = write;
+    if (scenario === 'clock rollback') t.mock.timers.setTime(1500);
+    else {
+      const other = await import('../storefront/app.js?newer-cooldown-tab');
+      await assert.rejects(request(other.createCheckoutAndStorePending, cooldown), {code: cooldown.code});
+    }
+    const durable = JSON.parse(storage.getItem(attemptKey));
+    assert.ok(durable.recovery.retryAt > Date.now());
+    assert.deepEqual(loadBrowserAttempt(configuration, storage).recovery, customerHelp);
+    assert.deepEqual(JSON.parse(storage.getItem(attemptKey)), durable, 'a read alone never repairs');
+    await assert.rejects(request(createCheckoutAndStorePending, cooldown), error => {
+      assertCustomerHelp(error);
+      return error.storageRecoveryRequired === undefined;
+    });
+    assert.deepEqual(JSON.parse(storage.getItem(attemptKey)), {...durable, recovery: customerHelp});
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0], bodies[1]);
+  });
+}
+
+test('native failed read preserves Customer guidance, not authority to write or POST', async () => {
+  const storage = storageFixture(), read = storage.getItem, write = storage.setItem;
+  const bodies = [], writes = [];
+  let unreadable = false;
+  storage.setItem = (key, value) => {
+    if (unreadable) writes.push(key);
+    else if (key === attemptKey && JSON.parse(value).recovery) {
+      unreadable = true;
+      throw Error('guidance write failed');
+    }
+    write(key, value);
+  };
+  storage.getItem = key => {
+    if (unreadable && key === attemptKey) throw Error('attempt read failed');
+    return read(key);
+  };
+  const fetchImpl = async (_url, req) => {
+    bodies.push(JSON.parse(req.body));
+    return {ok: false, status: 409, json: async () => ({...customerHelp})};
+  };
+  await withNativeStorefront(storage, fetchImpl, async ({client, add, checkout, elements, navigations}) => {
+    add.listeners.get('click')();
+    await checkout.listeners.get('click')();
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.equal(checkout.textContent, 'Checkout needs assistance');
+    assert.equal(checkout.disabled, true);
+    assert.equal(add.disabled, true);
+    const frozen = read(attemptKey), submitted = JSON.parse(frozen);
+    assert.deepEqual(submitted.payload, bodies[0]);
+    const retry = () => client.createCheckoutAndStorePending(options(storage, {
+      requestId: submitted.payload.checkout_request_id, fetchImpl,
+    }));
+    await assert.rejects(retry(), error => {
+      assertCustomerHelp(error);
+      return error.storageRecoveryRequired === true;
+    });
+    assert.deepEqual(writes, []);
+    assert.equal(read(attemptKey), frozen);
+    unreadable = false;
+    storage.setItem = write;
+    await assert.rejects(retry(), error => {
+      assertCustomerHelp(error);
+      return error.storageRecoveryRequired === undefined;
+    });
+    assert.deepEqual(JSON.parse(read(attemptKey)), {...submitted, recovery: customerHelp});
+    assert.equal(bodies.length, 1);
+    assert.deepEqual(navigations, []);
+  });
+});
 
 test('native receipt-only Customer assistance never claims that a volatile attempt is saved', async () => {
   const client = await import('../storefront/app.js?receipt-only-customer-help');
@@ -667,10 +761,10 @@ async function withNativeStorefront(storage, fetchImpl, inspect, search='',confi
       ? response({...catalogue,products:[{...catalogue.products[0],max_quantity:1,title:'Item A',currency:'AUD',amount_minor:100}]})
       : fetchImpl(url,request);
     Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>action()}},configurable:true});
-    await import(`../storefront/app.js?native-checkout-boot=${crypto.randomUUID()}`);
+    const client = await import(`../storefront/app.js?native-checkout-boot=${crypto.randomUUID()}`);
     await new Promise(setImmediate);
     const add=fixture.elements.get('#products').children[0].children.find(node=>node.tag==='button');
-    await inspect({...fixture,add,navigations,historyCalls,
+    await inspect({...fixture,client,add,navigations,historyCalls,
       checkout:fixture.elements.get('#checkout'),permission:fixture.elements.get('#review-invitation-opt-in')});
   } finally {
     for(const [key,descriptor] of previous){

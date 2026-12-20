@@ -253,7 +253,8 @@ async function withGelBoot(inspect,prepare=async()=>{}){
     await import(pathToFileURL(`${reload}/app.mjs`));
     for(let i=0;i<10&&!elements.has('email');i++)await new Promise(setImmediate);
     assert.ok(elements.has('email'),'actual GEL boot mounted checkout');
-    await inspect({storage,data,elements,navigations,submit:async(email,{inputEvent=true}={})=>{
+    const client=await import(pathToFileURL(`${reload}/core-storefront.js`));
+    await inspect({storage,data,elements,navigations,client,submit:async(email,{inputEvent=true}={})=>{
       const input=elements.get('email');input.value=email;
       if(inputEvent)input.listeners.get('input')();
       await elements.get('#checkout').listeners.get('click')();
@@ -316,6 +317,10 @@ const customerHelp = {
 
 function assertCustomerHelp(error) {
   assert.deepEqual(error.recovery, customerHelp);
+  assert.equal(error.code, customerHelp.code);
+  assert.equal(error.attempt_state, customerHelp.attempt_state);
+  assert.equal(error.preserve_attempt, true);
+  assert.equal(error.retryable, false);
   assert.match(error.message, /Contact the store/);
   assert.doesNotMatch(error.message, /saved|resume|try again|new checkout/i);
   return true;
@@ -369,6 +374,60 @@ for (const mode of ['throw', 'silent']) test(`GEL repairs ${mode} Customer assis
     assert.equal(storage.getItem('cartray.checkout-attempt.v1'), legacy);
     assert.equal(storage.getItem('cartray.cart.v1'), cart);
     repaired = [...data];
+  });
+});
+
+test('GEL failed read keeps store guidance and cannot authorize repair until storage returns', async () => {
+  await withGelBoot(async ({storage, data, elements, navigations, client, submit}) => {
+    const configuration = window.CARTRAY_STOREFRONT;
+    const key = 'cartray.browser-attempt.v1:' + encodeURIComponent(configuration.apiBaseUrl);
+    const read = storage.getItem, write = storage.setItem;
+    const bodies = [], writes = [];
+    let unreadable = false;
+    storage.setItem = (name, value) => {
+      if (unreadable) writes.push(name);
+      else if (name === key && JSON.parse(value).recovery) {
+        unreadable = true;
+        throw Error('guidance write failed');
+      }
+      write(name, value);
+    };
+    storage.getItem = name => {
+      if (unreadable && name === key) throw Error('attempt read failed');
+      return read(name);
+    };
+    globalThis.fetch = async (_url, request) => {
+      bodies.push(JSON.parse(request.body));
+      return {ok: false, status: 409, json: async () => ({...customerHelp})};
+    };
+    const email = 'buyer@example.test';
+    await submit(email);
+    assert.match(elements.get('#message').textContent, /Contact the store/);
+    assert.doesNotMatch(elements.get('#content').html, /Resume previous checkout|Retry to resume/);
+    assert.match(elements.get('#content').html, /Checkout needs assistance/);
+    assert.equal(elements.get('#checkout').disabled, true);
+    const frozen = [...data], attempt = JSON.parse(read(key));
+    assert.deepEqual(bodies, [{...attempt.payload, email}]);
+    // Invoke the shared client used by this boot, without simulating a disabled click.
+    const retry = () => client.createCheckoutAndStorePending({
+      configuration, storage, email, requestId: attempt.payload.checkout_request_id,
+      catalogueVersion: attempt.catalogueVersion, cart: new Map(attempt.items), revision: attempt.revision,
+    });
+    await assert.rejects(retry(), error => {
+      assert.equal(error.storageRecoveryRequired, true);
+      return assertCustomerHelp(error);
+    });
+    assert.deepEqual(writes, []);
+    assert.deepEqual([...data], frozen);
+    storage.getItem = read;
+    storage.setItem = write;
+    await assert.rejects(retry(), error => {
+      assert.equal(error.storageRecoveryRequired, undefined);
+      return assertCustomerHelp(error);
+    });
+    assert.deepEqual(JSON.parse(read(key)), {...attempt, recovery: customerHelp});
+    assert.equal(bodies.length, 1);
+    assert.deepEqual(navigations, []);
   });
 });
 
