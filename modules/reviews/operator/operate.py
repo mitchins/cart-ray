@@ -65,6 +65,25 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def unique_config_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate configuration field")
+        result[key] = value
+    return result
+
+
+def cli_result(value):
+    """Keep admission rules in protected state, never in CLI output."""
+    if isinstance(value, dict):
+        return {key: cli_result(item) for key, item in value.items()
+                if key not in ('checkout_email_policy', 'CARTRAY_CHECKOUT_EMAIL_POLICY')}
+    if isinstance(value, list):
+        return [cli_result(item) for item in value]
+    return value
+
+
 def read_private(path, *, raw=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -72,7 +91,7 @@ def read_private(path, *, raw=False):
         if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
             raise ValueError("credential/vault file must be a private regular file owned by the operator (chmod 600)")
         with os.fdopen(fd, "rb" if raw else "r", closefd=False) as stream:
-            return stream.read(32769) if raw else json.load(stream)
+            return stream.read(32769) if raw else json.load(stream, object_pairs_hook=unique_config_keys)
     finally:
         os.close(fd)
 
@@ -120,10 +139,25 @@ def validate_config(config):
         "post_purchase_email_provider",
         "fulfilment",
         "invoice_policy",
+        "checkout_email_policy",
     }
     if not isinstance(config, dict) or set(config) - required - optional or required - set(config):
         raise ValueError("installation config has missing or unknown fields")
     config = dict(config)
+    if config.get("checkout_email_policy") is not None:
+        from cartray.checkout_email_policy import CheckoutEmailPolicy
+        from cartray.errors import CheckoutValidationError
+
+        try:
+            policy = CheckoutEmailPolicy.from_json(json.dumps(config["checkout_email_policy"]))
+            config["checkout_email_policy"] = {
+                "mode": policy.mode, "addresses": list(policy.addresses), "domains": list(policy.domains),
+            }
+        except (CheckoutValidationError, TypeError, ValueError) as error:
+            raise ValueError("invalid checkout email policy") from error
+        serialized_policy = json.dumps(config["checkout_email_policy"], separators=(",", ":"))
+        if len(serialized_policy.encode("utf-8")) > 5 * 1024:
+            raise ValueError("checkout email policy secret exceeds the 5KB UTF-8 limit")
     if config.get("invoice_policy") is not None:
         from cartray.errors import CheckoutValidationError
         from cartray.invoice_policy import InvoicePolicy
@@ -270,6 +304,7 @@ def validate_config(config):
         raise ValueError("post-purchase fingerprint requires a protected action file")
     return {
         "invoice_policy": None,
+        "checkout_email_policy": None,
         "reviews_enabled": True,
         "review_invitation_default_checked": "store_review_subject" not in config,
         "merchant_name": "Squirrel’s Acorn Store",
@@ -286,7 +321,7 @@ class Installation(PostPurchaseOperator):
         self.directory = Path(directory).resolve()
         self.state_path = self.directory / "inventory.json"
         self.vault_path = self.directory / "secrets.json"
-        self.state = json.loads(self.state_path.read_text())
+        self.state = json.loads(self.state_path.read_text(), object_pairs_hook=unique_config_keys)
         self.config = validate_config(self.state["config"])
         if (any(k.startswith('queue:') for k in self.state.get('resources', {}))
                 or any(k.startswith('queue:') for k in self.state.get('pending', {}))
@@ -788,6 +823,7 @@ class Installation(PostPurchaseOperator):
 
     def check_schema(self):
         self.assert_resources()
+        chains = self.migrations()
         namespaces = self.api.query(self.db("commerce"), "SELECT DISTINCT namespace FROM cartray_operator_migrations")
         if {row["namespace"] for row in namespaces} != set(self.migrations()):
             raise ValueError("unknown or missing migration namespace")
@@ -799,6 +835,11 @@ class Installation(PostPurchaseOperator):
             )
             if actual != expected:
                 raise ValueError(f"{role}: live migration ledger differs; no application rollback/deploy is permitted")
+            if role not in chains or expected != self.source_migration_ledger(chains[role]):
+                raise ValueError(
+                    f"{role}: migration ledger differs from source; "
+                    "migrate with compatible source before build/deploy"
+                )
         if set(self.state.get("migration_ledgers", {})) != set(self.migrations()):
             raise ValueError("all configured migration ledgers are required")
 
@@ -988,10 +1029,14 @@ class Installation(PostPurchaseOperator):
     def catalogue_config(self):
         return {key: self.state['config'][key] for key in
                 ('merchant_inputs', 'merchant_inputs_sha256', 'preflight_lock', 'subject_map', 'subject_details',
-                 'store_review_subject', 'review_invitation_default_checked', 'invoice_policy')
-                if key in self.state['config'] and (key != 'invoice_policy' or self.state['config'][key] is not None)}
+                 'store_review_subject', 'review_invitation_default_checked', 'invoice_policy', 'checkout_email_policy')
+                if key in self.state['config'] and (key not in ('invoice_policy', 'checkout_email_policy')
+                                                  or self.state['config'][key] is not None)}
 
     def use_catalogue_config(self, values):
+        if 'checkout_email_policy' not in values:
+            self.state['config'].pop('checkout_email_policy', None)
+            self.config['checkout_email_policy'] = None
         if 'invoice_policy' not in values:
             self.state['config'].pop('invoice_policy', None)
             self.config['invoice_policy'] = None
@@ -1056,10 +1101,10 @@ class Installation(PostPurchaseOperator):
         fields = {'merchant_inputs', 'preflight_lock', 'subject_map', 'subject_details'}
         if (not isinstance(values, dict) or not fields <= values.keys()
                 or values.keys() - fields - {'store_review_subject', 'review_invitation_default_checked',
-                                            'invoice_policy'}):
+                                            'invoice_policy', 'checkout_email_policy'}):
             raise ValueError('catalogue configuration requires merchant_inputs, preflight_lock, '
                              'subject_map, subject_details and optional store_review_subject/'
-                             'review_invitation_default_checked/invoice_policy')
+                             'review_invitation_default_checked/invoice_policy/checkout_email_policy')
         if (values.get('store_review_subject') is not None
                 and self.config.get('store_review_subject') is None
                 and 'review_invitation_default_checked' not in values):
@@ -1095,6 +1140,8 @@ class Installation(PostPurchaseOperator):
                 '--output', str(Path(temporary) / 'catalogue.py'),
             ])
         replacement = {**values, 'review_invitation_default_checked': candidate['review_invitation_default_checked'],
+                       **({'checkout_email_policy': candidate['checkout_email_policy']}
+                          if candidate['checkout_email_policy'] is not None else {}),
                        **({'invoice_policy': candidate['invoice_policy']}
                           if candidate['invoice_policy'] is not None else {}),
                        **({'store_review_subject': candidate['store_review_subject']}
@@ -1166,9 +1213,10 @@ class Installation(PostPurchaseOperator):
 
     def merchant_config_hash(self):
         if "merchant_inputs" not in self.config:
-            policy = self.config.get("invoice_policy")
-            return (digest(json.dumps({'invoice_policy': policy}, sort_keys=True, separators=(',', ':')).encode())
-                    if policy is not None else None)
+            policies = {key: self.config[key] for key in ('invoice_policy', 'checkout_email_policy')
+                        if self.config.get(key) is not None}
+            return (digest(json.dumps(policies, sort_keys=True, separators=(',', ':')).encode())
+                    if policies else None)
         fields = ("store_key", "subject_map", "subject_details", "merchant_name", "theme", "reviews_enabled",
                   "review_invitation_default_checked")
         identity = {key: self.config[key] for key in fields}
@@ -1181,6 +1229,8 @@ class Installation(PostPurchaseOperator):
             identity["post_purchase_email_provider"] = self.config["post_purchase_email_provider"]
         if self.config.get("invoice_policy") is not None:
             identity["invoice_policy"] = self.config["invoice_policy"]
+        if self.config.get("checkout_email_policy") is not None:
+            identity["checkout_email_policy"] = self.config["checkout_email_policy"]
         encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"))
         return digest(encoded.encode())
 
@@ -1221,7 +1271,7 @@ class Installation(PostPurchaseOperator):
             release_id += '-' + signature
         release = self.directory / "releases" / release_id
         if (release / "build.json").exists():
-            recorded = json.loads((release / "build.json").read_text())
+            recorded = json.loads((release / "build.json").read_text(), object_pairs_hook=unique_config_keys)
             if (recorded.get("merchant_inputs_sha256") != self.config.get("merchant_inputs_sha256")
                     or recorded.get("merchant_lock_sha256") != merchant_lock_hash
                     or recorded.get("merchant_config_sha256") != merchant_config_hash):
@@ -1319,6 +1369,8 @@ class Installation(PostPurchaseOperator):
             "resource_config_encoding": "bounded-secrets-v1",
             "store_review_contract": 1,
             "checkout_invoice_policy_version": 1,
+            "checkout_email_policy_version": 1,
+            "checkout_email_policy": self.config.get("checkout_email_policy"),
             "invoice_policy": self.config.get("invoice_policy"),
             **({"store_review_subject": self.config["store_review_subject"]}
                if "store_review_subject" in self.config else {}),
@@ -1389,7 +1441,8 @@ class Installation(PostPurchaseOperator):
         self.pin_suppression()
         if "build" not in self.state:
             raise ValueError("build the clean commit before deployment")
-        build = json.loads((self.directory / "releases" / self.state["build"] / "build.json").read_text())
+        build = json.loads((self.directory / "releases" / self.state["build"] / "build.json").read_text(),
+                           object_pairs_hook=unique_config_keys)
         self.check_resource_config_compatibility(build)
         if build.get("merchant_inputs_sha256") != self.config.get("merchant_inputs_sha256"):
             raise ValueError("release merchant inputs differ; rebuild before deploying")
@@ -1594,6 +1647,10 @@ class Installation(PostPurchaseOperator):
                 source = config_path.read_text()
                 start = source.index(STOREFRONT_CONFIG_PREFIX) + len(STOREFRONT_CONFIG_PREFIX)
                 public, end = json.JSONDecoder().raw_decode(source[start:])
+                if self.config.get('checkout_email_policy') is not None:
+                    public['checkoutEmailRequired'] = True
+                else:
+                    public.pop('checkoutEmailRequired', None)
                 from cartray.store import review_invitation_disclosure
                 version, wording = review_invitation_disclosure(
                     version="review-invitation-v4" if "store_review_subject" in self.config else "review-invitation-v3")
@@ -1779,6 +1836,13 @@ class Installation(PostPurchaseOperator):
                 "text", binding.get("json")
             ):
                 errors.append(f"{role}.vars.{name}: differs from inventory")
+        if role == "source":
+            policy_binding = observed.get('CARTRAY_CHECKOUT_EMAIL_POLICY')
+            if self.config.get('checkout_email_policy') is not None:
+                if not policy_binding or policy_binding.get('type') != 'secret_text':
+                    errors.append('source.bindings.CARTRAY_CHECKOUT_EMAIL_POLICY: missing/wrong secret type')
+            elif policy_binding is not None:
+                errors.append('source.bindings.CARTRAY_CHECKOUT_EMAIL_POLICY: unexpected policy binding')
         if role == "source" and "fulfilment" in self.config:
             names = resource_config_bindings(self.credentials["fulfilment_resources"])
             actual_names = {name for name in observed if name.startswith('CARTRAY_RESOURCE_CONFIG')}
@@ -2025,6 +2089,33 @@ class Installation(PostPurchaseOperator):
                              'configured/deployed policies also require support; '
                              'use a compatible release or forward fix')
 
+    def check_checkout_email_policy_rollback(self, release):
+        database = self.db('commerce')
+        columns = {row['name'] for row in self.api.query(database, "SELECT name FROM pragma_table_info('orders')")}
+        if not columns:
+            raise ValueError('cannot verify checkout email admission history; inspect commerce schema')
+        history = False
+        if 'email_admission_json' in columns:
+            rows = self.api.query(database,
+                'SELECT EXISTS(SELECT 1 FROM orders WHERE email_admission_json IS NOT NULL) AS present')
+            if len(rows) != 1 or rows[0].get('present') not in (0, 1):
+                raise ValueError('cannot verify checkout email admission history')
+            history = bool(rows[0]['present'])
+        deployment = self.state.get('deployment', {})
+        policies = [self.config.get('checkout_email_policy'), release.get('checkout_email_policy'),
+                    (release.get('catalogue_config') or {}).get('checkout_email_policy'),
+                    (deployment.get('catalogue_config') or {}).get('checkout_email_policy')]
+        source_version = deployment.get('versions', {}).get('source')
+        if source_version:
+            policies.extend((previous.get('catalogue_config') or previous).get('checkout_email_policy')
+                            for previous in self.state['releases']
+                            if previous.get('versions', {}).get('source') == source_version)
+        capability = release.get('checkout_email_policy_version')
+        if (history or any(policy is not None for policy in policies)) and (
+            type(capability) is not int or capability != 1
+        ):
+            raise ValueError('checkout email policy requires a capable release; use a forward fix')
+
     def rollback(self, index):
         if self.state.get("post_purchase_provider_migration"):
             raise ValueError("finish credential reconfiguration and OFF deployment before rollback")
@@ -2033,6 +2124,7 @@ class Installation(PostPurchaseOperator):
         if not self.state["releases"] or not -len(self.state["releases"]) <= index < len(self.state["releases"]):
             raise ValueError("requested compatible release is not in this installation inventory")
         release = self.state["releases"][index]
+        self.check_checkout_email_policy_rollback(release)
         self.check_invoice_policy_rollback(release)
         self.check_store_review_rollback(release)
         self.pin_suppression()
@@ -2050,9 +2142,16 @@ class Installation(PostPurchaseOperator):
                     or release.get('merchant_lock_sha256') != digest(Path(self.config['preflight_lock']).read_bytes())):
                 raise ValueError('rollback catalogue snapshot is unavailable or incompatible; retain current inputs')
         else:
+            if ('checkout_email_policy' not in release
+                    and self.config.get('checkout_email_policy') is not None):
+                raise ValueError('rollback checkout email policy snapshot is unavailable')
+            email_policy = validate_config({**self.config, 'checkout_email_policy':
+                                            release.get('checkout_email_policy')})['checkout_email_policy']
             if 'invoice_policy' not in release and release.get('merchant_config_sha256') is not None:
                 raise ValueError('rollback invoice policy snapshot is unavailable; use a recorded compatible release')
             policy = validate_config({**self.config, 'invoice_policy': release.get('invoice_policy')})['invoice_policy']
+            self.config['checkout_email_policy'] = email_policy
+            self.state['config']['checkout_email_policy'] = email_policy
             self.config['invoice_policy'] = policy
             self.state['config']['invoice_policy'] = policy
         if "merchant_inputs" in self.config:
@@ -2145,6 +2244,11 @@ class Installation(PostPurchaseOperator):
         }
         return chains if self.config["reviews_enabled"] else {"commerce": chains["commerce"]}
 
+    @staticmethod
+    def source_migration_ledger(paths):
+        return [{"position": i + 1, "path": str(path.relative_to(ROOT)), "checksum": digest(path.read_bytes())}
+                for i, path in enumerate(paths)]
+
     def migrate(self):
         self.require_post_purchase_off()
         self.assert_resources()
@@ -2165,10 +2269,7 @@ class Installation(PostPurchaseOperator):
                 "SELECT position,path,checksum FROM cartray_operator_migrations WHERE namespace=? ORDER BY position",
                 [role],
             )
-            expected = [
-                {"position": i + 1, "path": str(path.relative_to(ROOT)), "checksum": digest(path.read_bytes())}
-                for i, path in enumerate(paths)
-            ]
+            expected = self.source_migration_ledger(paths)
             if rows != expected[: len(rows)]:
                 raise ValueError(
                     f"{role}: unknown, reordered or changed migration; no downgrade or repair is automatic"
@@ -2354,7 +2455,7 @@ def main():
                 # The lock is not installation content.
                 if (args.directory / "inventory.json").exists():
                     raise ValueError("inventory already exists; resume its commands instead")
-                config = json.loads(args.config.read_text())
+                config = json.loads(args.config.read_text(), object_pairs_hook=unique_config_keys)
                 installation = Installation.plan(args.directory, config)
                 result = {
                     "phase": "planned",
@@ -2375,7 +2476,8 @@ def main():
                 elif args.command == 'reconfigure-test-recipients':
                     result = installation.reconfigure_test_recipients(read_private(args.config))
                 elif args.command == 'reconfigure-catalogue':
-                    result = installation.reconfigure_catalogue(json.loads(args.config.read_text()))
+                    result = installation.reconfigure_catalogue(
+                        json.loads(args.config.read_text(), object_pairs_hook=unique_config_keys))
                 elif args.command == "activate":
                     result = installation.activate(args.enable_test_delivery)
                 elif args.command == "rollback":
@@ -2405,7 +2507,7 @@ def main():
                     )
                 else:
                     result = getattr(installation, args.command)()
-            print(json.dumps(result, indent=2))
+            print(json.dumps(cli_result(result), indent=2))
             if args.command == 'first-send-order' and result.get('status') != (
                     'PLAN_NO_SEND' if args.dry_run else 'ACCEPTED_NOT_DELIVERED'):
                 parser.exit(2, 'First send requires reconciliation; inspect the protected receipt and do not retry.\n')

@@ -1,6 +1,14 @@
 # Checkout recovery authority (issue 116)
 
-## Status: Phase 1 draft candidate; HOLD pending final review and hosted CI
+## Current Source Status
+
+The Phase 1 recovery implementation merged in PR #119 at `d3cc3ab`.
+The dated draft reviews below are retained history, not current merge blockers.
+Hosted EP acceptance remains separate. PR #118 adds optional email admission on
+top of that ledger; see the [maintainer contract](checkout-admission-recovery.md)
+for frozen recovery versus fresh creation, Customer errors and activation gates.
+
+## Historical Draft Qualification
 
 ### 18 December publication qualification
 

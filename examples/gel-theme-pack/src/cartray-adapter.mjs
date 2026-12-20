@@ -41,11 +41,15 @@ export async function createAdapter(config) {
     return null;
   }
   function releaseLegacyAttempt(requestId){
-    if(typeof requestId!=='string')return;
+    if(typeof requestId!=='string')return false;
+    if(!storage)return attempt?.requestId===requestId;
     try{
       const saved=JSON.parse(storage?.getItem(attemptKey)||'null');
-      if(saved?.requestId===requestId)storage.removeItem(attemptKey);
-    }catch{ /* Do not retire a record whose owner cannot be read. */ }
+      if(saved===null)return true;
+      if(saved.requestId!==requestId)return false;
+      storage.removeItem(attemptKey);
+      return storage.getItem(attemptKey)===null;
+    }catch{return false;}
   }
   function markUnknownState(target){
     attemptReadUnknown=true;cartRecoveryPending=true;
@@ -106,6 +110,7 @@ export async function createAdapter(config) {
     permissionEnabled:source.reviewInvitationsEnabled===true,
     permissionWording:source.reviewInvitationWording,
     checkoutEnabled:source.checkoutEnabled===true,
+    emailRequired:source.checkoutEmailRequired===true,
     checkoutLocked:params.get('checkout')==='complete',
     attemptPending:Boolean(attempt)||attemptReadUnknown,
     get cartRecoveryPending(){return cartRecoveryPending;},
@@ -125,7 +130,7 @@ export async function createAdapter(config) {
       addToCart(cart,p);revision++;persistCart(storage,catalogue.version,cart,revision);return true;
     },
     setPermission(value){if(!this.checkoutLocked&&!this.attemptPending&&!cartRecoveryPending)this.state.permission=value===true;},
-    async checkout({receiptOnly=false,expectedAttemptId=undefined}={}){
+    async checkout({receiptOnly=false,expectedAttemptId=undefined,email=undefined}={}){
       storage=browserStorage();
       if(this.checkoutLocked || !this.checkoutEnabled)throw new Error('Checkout is not available.');
       if(expectedAttemptId!==undefined&&(!receiptOnly||typeof expectedAttemptId!=='string'))throw new Error('Checkout is not available.');
@@ -183,6 +188,10 @@ export async function createAdapter(config) {
         }
         refreshAttemptState(this);
         checkIntent();checkLegacySnapshot();
+        if(source.checkoutEmailRequired===true&&(typeof email!=='string'||!email.trim())){
+          const error=new Error('Email is required for checkout.');
+          error.checkoutEmailValidation=true;throw error;
+        }
         const expectedRequestId=attempt?.browserAttempt?intentId:null;
         if(!attempt){
           if(!selectedCart.size)throw new Error('Checkout is not available.');
@@ -191,7 +200,7 @@ export async function createAdapter(config) {
           try {storage?.setItem(attemptKey,JSON.stringify(attempt));} catch { /* retain in memory */ }
         }
         this.attemptPending=true;submittedRequestId=attempt.requestId;
-        const result=await createCheckoutAndStorePending({configuration:source,
+        const result=await createCheckoutAndStorePending({configuration:source,email,
           catalogueVersion:attempt.browserAttempt?attempt.catalogueVersion:catalogue.version,
           cart:attempt.browserAttempt?new Map(attempt.items):selectedCart,
           revision:attempt.browserAttempt?attempt.revision:selectedRevision,
@@ -203,6 +212,16 @@ export async function createAdapter(config) {
         attempt=null;this.attemptPending=false;
         return result.state?checkoutRecoveryPath(location.pathname,result):result.url;
       }catch(error){
+        if(error.checkoutCode==='email_admission'&&error.checkoutAttemptPreserved===false){
+          if(releaseLegacyAttempt(submittedRequestId))attempt=null;
+          else{
+            // The shared record was retired, but legacy ownership is still unresolved.
+            error.checkoutAttemptPreserved=error.preserve_attempt=true;
+            error.attempt_state='unresolved';error.storageRecoveryRequired=true;
+            error.recovery={code:'email_admission',attempt_state:'unresolved',preserve_attempt:true,retryable:false};
+            error.message+=' Browser state could not be cleared. Restore browser storage access and retry.';
+          }
+        }
         if(error.receiptRecoveryRequired)cartRecoveryPending=true;
         if(error.cartStateUnknown)markUnknownState(this);
         else{

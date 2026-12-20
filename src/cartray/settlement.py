@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .canonical import CanonicalItem, canonical_items
-from .errors import SettlementInconsistency, WebhookValidationError
+from .errors import EmailAdmissionMismatch, SettlementInconsistency, WebhookValidationError
 from .store import SettlementContext, SettlementRejection
 from .stripe import CheckoutMetadataVerifier, ProjectionSealError, StripeCheckoutSessionRetriever
 from .webhook import StripeWebhookEvent
@@ -65,6 +65,9 @@ class StripeSettlementService:
             raise
         try:
             self._reconcile(context, session, projection_items)
+        except EmailAdmissionMismatch:
+            await self._record_rejection(event, SettlementRejection.EMAIL_ADMISSION)
+            raise
         except SettlementInconsistency:
             await self._record_rejection(event, SettlementRejection.RECONCILIATION)
             raise
@@ -98,6 +101,17 @@ class StripeSettlementService:
     @staticmethod
     def _reconcile(context, session, projection_items) -> None:
         order = context.order
+        if order.email_admission_json is not None and session.status == 'complete':
+            import json
+
+            from .checkout_email_policy import email
+            from .errors import CheckoutValidationError
+            try:
+                matches = email(session.customer_details_email) == json.loads(order.email_admission_json)['email']
+            except CheckoutValidationError:
+                matches = False
+            if not matches:
+                raise EmailAdmissionMismatch('Stripe authoritative email differs from admission')
         if context.checkout_session_id != session.session_id:
             raise SettlementInconsistency("D1 order is bound to a different Checkout Session")
         metadata = session.metadata

@@ -7,6 +7,8 @@ from .models import CheckoutRedirect, CheckoutSpec
 
 
 class PaymentGateway(Protocol):
+    def prepare_customer(self, order_id, admission) -> str: ...
+    async def resolve_customer(self, order, preparation, customer_id): ...
     async def create_checkout(self, spec: CheckoutSpec) -> CheckoutRedirect: ...
     def prepare_create(self, spec: CheckoutSpec) -> dict: ...
     async def submit_create(self, attempt, spec, before_transport, checkpoint) -> None: ...
@@ -19,6 +21,13 @@ class FakePaymentGateway:
 
     requests: list[CheckoutSpec] = field(default_factory=list)
     redirects: dict[str, CheckoutRedirect] = field(default_factory=dict)
+
+    def prepare_customer(self, order_id, admission):
+        from .attempts import customer_request
+        return customer_request(order_id, admission)
+
+    async def resolve_customer(self, order, preparation, customer_id):
+        return customer_id or "cus_" + order.order_id.replace("_", "")
 
     def prepare_create(self, spec):
         from dataclasses import asdict

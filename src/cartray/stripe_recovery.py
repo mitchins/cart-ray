@@ -1,11 +1,12 @@
 """Non-creating recovery of an already checkpointed TEST Checkout Session."""
 import json
 import re
+import time
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-from .errors import SettlementInconsistency
+from .errors import CheckoutRecoveryRequired, SettlementInconsistency
 from .invoice_policy import InvoicePolicy
 from .models import CheckoutRecoveryStatus, CheckoutRedirect
 
@@ -51,7 +52,9 @@ def validate_invoice(raw, order_spec, lines):
             or len({x.get("name") for x in fields}) != 2
             or data.get("footer") != policy.footer
             or (data.get("rendering_options") or {}).get("amount_tax_display") != "include_inclusive_tax"
-            or raw.get("billing_address_collection") != "required" or raw.get("customer_creation") != "always"):
+            or raw.get("billing_address_collection") != "required"
+            or (raw.get("customer_creation") not in (None, "if_required") if order_spec.customer_id is not None
+                else raw.get("customer_creation") != "always")):
         raise SettlementInconsistency("invoice presentation mismatch")
     for line in lines:
         price = line.get("price", {})
@@ -80,6 +83,42 @@ def validate_invoice(raw, order_spec, lines):
 
 
 class StripeRecoveryMixin:
+    def prepare_customer(self, order_id, admission):
+        from .attempts import customer_request
+        if not self.client.secret_key.startswith(("sk_test_", "rk_test_")):
+            raise ValueError("Customer preparation requires TEST credentials")
+        self._require_recovery_verifier()
+        checkout_url(self.checkout_origin.rstrip("/") + "/", self.checkout_origin)
+        return customer_request(order_id, admission)
+
+    async def resolve_customer(self, order, preparation, customer_id):
+        expected = self.prepare_customer(order.order_id, order.email_admission_json)
+        if preparation["request_json"] != expected:
+            raise SettlementInconsistency("Customer preparation mismatch")
+        request = json.loads(expected)
+        if customer_id is None:
+            age = time.time() - preparation["prepared_at"]
+            if not 0 <= age < 23 * 3600:
+                raise SettlementInconsistency("Customer replay window elapsed; operator reconciliation required")
+            from .stripe import StripeApiError
+            try:
+                customer = await self.client.post("/v1/customers", request["form"],
+                                                  idempotency_key=request["idempotency_key"])
+            except StripeApiError as error:
+                # API v1 can cache a 5xx under this key. Preserve preparation for
+                # operator reconciliation, not an automatic two-second retry.
+                if error.status is not None and 500 <= error.status < 600:
+                    raise CheckoutRecoveryRequired("checkout_outcome_unresolved", "prepared") from error
+                raise
+        else:
+            customer = await self.client.get(f"/v1/customers/{customer_id}", {})
+        found = customer.get("id")
+        if (not isinstance(found, str) or not re.fullmatch(r"cus_[A-Za-z0-9]+", found)
+                or (customer_id is not None and found != customer_id)
+                or customer.get("deleted") or customer.get("email") != request["form"]["email"]):
+            raise SettlementInconsistency("Customer identity or admitted email changed")
+        return found
+
     def _require_recovery_verifier(self):
         if self.projection_verifier is None:
             raise RuntimeError("checkout recovery verification is not configured")
@@ -111,6 +150,8 @@ class StripeRecoveryMixin:
         except Exception:
             # Only retry the identical local positive evidence, never the POST.
             await checkpoint(session_id, pi if valid_pi else None, state)
+        if spec.customer_id is not None and raw.get("customer") != spec.customer_id:
+            raise SettlementInconsistency("Session Customer does not match immutable binding")
         # Checkpoint identity even when the URL is absent or invalid.
         if raw.get("status") == "open":
             checkout_url(raw.get("url"), self.checkout_origin)
@@ -123,6 +164,7 @@ class StripeRecoveryMixin:
         session_id = attempt["session_id"]
         raw = await self.client.get(f"/v1/checkout/sessions/{session_id}", {})
         if (not isinstance(raw, dict) or not isinstance(raw.get("metadata"), dict)
+                or (spec.customer_id is not None and raw.get("customer") != spec.customer_id)
                 or raw.get("id") != session_id or raw.get("livemode") is not False or raw.get("mode") != "payment"
                 or raw.get("client_reference_id") != attempt["attempt_id"]
                 or raw.get("metadata", {}).get("cartray_attempt_nonce") != attempt["binding_nonce"]
@@ -249,6 +291,7 @@ class StripeRecoveryMixin:
 
     def _binding(self, raw, attempt, spec):
         if (not isinstance(raw, dict) or raw.get("id") != attempt["session_id"]
+                or (spec.customer_id is not None and raw.get("customer") != spec.customer_id)
                 or raw.get("livemode") is not False or raw.get("mode") != "payment"
                 or raw.get("client_reference_id") != attempt["attempt_id"]
                 or not isinstance(raw.get("metadata"), dict)

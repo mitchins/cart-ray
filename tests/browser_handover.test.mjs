@@ -22,6 +22,39 @@ function options(storage, overrides={}) {
 }
 function response(value=result) { return {ok:true,status:201, json:async()=>value}; }
 
+for(const uncertain of [false,true])test(`typed email refusal has truthful ${uncertain?'preserved':'retired'} request guidance`,async()=>{
+  const storage=storageFixture(),config={...configuration,checkoutEmailRequired:true};
+  const opts=options(storage,{configuration:config,email:'denied@outside.invalid'});
+  if(uncertain)await assert.rejects(createCheckoutAndStorePending({...opts,fetchImpl:async()=>{throw Error('response lost');}}));
+  await assert.rejects(createCheckoutAndStorePending({...opts,fetchImpl:async()=>({ok:false,status:400,json:async()=>({code:'email_admission'})})}),error=>{
+    assert.equal(error.code,'email_admission');assert.equal(error.preserve_attempt,uncertain);
+    assert.equal(error.checkoutAttemptPreserved,uncertain);assert.equal(error.retryable,false);
+    assert.match(error.message,/email address cannot be used/);assert.doesNotMatch(error.message,/outcome is not yet known/);
+    return true;
+  });
+  const saved=loadBrowserAttempt(config,storage);
+  assert.equal(Boolean(saved),uncertain);
+  if(uncertain)assert.equal(saved.recovery.code,'email_admission');
+});
+
+test('missing email is rejected before a fresh attempt is marked submitted or saved',async()=>{
+  const storage=storageFixture(),config={...configuration,checkoutEmailRequired:true};
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{configuration:config,
+    fetchImpl:async()=>assert.fail('must not POST')})),/Email is required/);
+  assert.equal(loadBrowserAttempt(config,storage),null);
+});
+
+test('failed fresh-refusal retirement retains truthful storage recovery instead of releasing authority',async()=>{
+  const storage=storageFixture(),config={...configuration,checkoutEmailRequired:true};
+  storage.removeItem=()=>{throw Error('blocked');};
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{configuration:config,email:'denied@outside.invalid',
+    fetchImpl:async()=>({ok:false,status:400,json:async()=>({code:'email_admission'})})})),error=>{
+    assert.equal(error.preserve_attempt,true);assert.equal(error.checkoutAttemptPreserved,true);
+    assert.equal(error.storageRecoveryRequired,true);assert.equal(error.code,'email_admission');return true;
+  });
+  assert.ok(loadBrowserAttempt(config,storage));
+});
+
 test('maximum server retry survives a one-second clock rollback and reload without an early POST',async t=>{
   t.mock.timers.enable({apis:['Date'],now:10000});
   const storage=storageFixture();let posts=0;
@@ -416,6 +449,10 @@ function nativeReturnDocument() {
       assert.ok(this.parent,'inserted return content must be attached to the document');
       node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this)+1,0,node);
     }
+    before(node) {
+      node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this),0,node);
+    }
+    reportValidity() { return Boolean(this.value); }
     setAttribute(name,value) { this.attributes[name]=value; }
     addEventListener(name,handler) { this.listeners.set(name,handler); }
   }
@@ -437,12 +474,12 @@ function nativeReturnDocument() {
   }};
 }
 
-async function withNativeStorefront(storage, fetchImpl, inspect, search='') {
+async function withNativeStorefront(storage, fetchImpl, inspect, search='',config={}) {
   const previous=new Map(['window','document','fetch','navigator'].map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
   const fixture=nativeReturnDocument(), navigations=[], historyCalls=[];
   fixture.elements.get('#checkout').textContent='Checkout';
   try {
-    globalThis.window={CARTRAY_STOREFRONT:{...configuration,reviewInvitationsEnabled:true},localStorage:storage,
+    globalThis.window={CARTRAY_STOREFRONT:{...configuration,reviewInvitationsEnabled:true,...config},localStorage:storage,
       location:{pathname:'/shop/',search,assign:url=>navigations.push(url)},
       history:{replaceState:(...args)=>historyCalls.push(args)},confirm:()=>false};
     globalThis.document=fixture.document;
@@ -461,6 +498,37 @@ async function withNativeStorefront(storage, fetchImpl, inspect, search='') {
     }
   }
 }
+
+test('native boot displays original-email correction without replacing the frozen request',async()=>{
+  const storage=storageFixture();let posts=0;
+  await withNativeStorefront(storage,async()=>{posts++;throw Error('response lost');},async({root,add,checkout,elements,navigations})=>{
+    const input=root.children.find(node=>node.tag==='label').children[0];
+    input.value='original@example.test';add.listeners.get('click')();await checkout.listeners.get('click')();
+    const frozen=storage.getItem(attemptKey);
+    for(let i=0;i<2;i++){
+      input.value='different@example.test';await checkout.listeners.get('click')();
+      assert.match(elements.get('#status').textContent,/Use the original email address/);
+      assert.equal(storage.getItem(attemptKey),frozen);assert.equal(posts,1);
+    }
+    assert.deepEqual(navigations,[]);assert.equal(add.disabled,true);
+  },'',{checkoutEmailRequired:true});
+});
+
+for(const uncertain of [false,true])test(`native boot displays actionable email refusal ${uncertain?'after lost response':'on fresh checkout'}`,async()=>{
+  const storage=storageFixture();let posts=0;
+  await withNativeStorefront(storage,async()=>{
+    posts++;if(uncertain&&posts===1)throw Error('response lost');
+    return {ok:false,status:400,json:async()=>({code:'email_admission'})};
+  },async({root,add,checkout,elements,navigations})=>{
+    root.children.find(node=>node.tag==='label').children[0].value='denied@outside.invalid';
+    add.listeners.get('click')();
+    await checkout.listeners.get('click')();
+    if(uncertain)await checkout.listeners.get('click')();
+    assert.match(elements.get('#status').textContent,/email address cannot be used/);
+    assert.doesNotMatch(elements.get('#status').textContent,/outcome is not yet known/);
+    assert.deepEqual(navigations,[]);assert.equal(add.disabled,uncertain);
+  },'',{checkoutEmailRequired:true});
+});
 
 for(const reload of [false,true])test(`native lost-response retry freezes edits and reuses the exact request${reload?' after reload':''}`,async()=>{
   const storage=storageFixture(), bodies=[];

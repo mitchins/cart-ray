@@ -41,3 +41,6 @@ button {
   cursor: pointer;
   padding: 0.6rem 1rem;
 }
+
+.checkout-email { display: grid; gap: .5rem; margin-block: 1rem; }
+.checkout-email input { font: inherit; padding: .65rem; border: 1px solid currentColor; border-radius: .2rem; width: 100%; box-sizing: border-box; }
