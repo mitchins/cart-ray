@@ -70,10 +70,17 @@ If saving assistance failed, a subsequent call under that lock repairs only the
 guidance on the same validated durable attempt. It keeps the contact-store
 message, even if storage still fails, and sends no checkout POST. Already-durable
 assistance is not rewritten. Reloading after successful repair retains assistance.
-This repair requires a subsequent same-client call; restoring storage alone does
-not trigger it. The disabled assistance control is not a repair action. A reload
-before repair can still lose memory-only guidance; do not claim automatic
-buyer-facing storage recovery from this path.
+When saving assistance fails, native and GEL carts provide a separate **Save
+checkout status** action. After restoring browser storage, use that action before
+reloading. It calls a local-only repair under the same lock, checks the original
+request identity and patches only its guidance. It cannot create or resume a
+checkout, replace a request or overwrite a known Session. Checkout remains
+disabled. Only a verified save reports that the status was saved and hides the
+action; failed saves retain the contact-store guidance and retry action.
+Restoring storage alone cannot persist memory-only state; reloading before the
+save succeeds can still lose that guidance. Receipt-only checkout has no promise
+of browser persistence. Cancelled-return views use the same assistance guidance
+as the cart.
 Browser-only lost-response uncertainty retains same-request recovery guidance;
 it is not itself positive evidence of a provider-declared Customer error.
 

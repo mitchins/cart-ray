@@ -159,7 +159,19 @@ for (const scenario of ['clock rollback', 'newer tab']) {
   });
 }
 
-test('native failed read preserves Customer guidance, not authority to write or POST', async () => {
+async function clickSaveStatus(elements, {expectHelp = true} = {}) {
+  const button = elements.get('#save-checkout-status');
+  assert.equal(button?.textContent, 'Save checkout status');
+  assert.ok(!button.hidden && !button.disabled);
+  const saving = button.listeners.get('click')();
+  assert.equal(button.disabled, true, 'cannot start a second repair while saving');
+  assert.equal(elements.get('#checkout').disabled, true);
+  await saving;
+  assert.equal(elements.get('#checkout').disabled, expectHelp);
+  if (!expectHelp) assert.equal(elements.get('#checkout').textContent, 'Resume checkout');
+}
+
+test('native Save checkout status survives a failed read and restores assistance on fresh boot', async () => {
   const storage = storageFixture(), read = storage.getItem, write = storage.setItem;
   const bodies = [], writes = [];
   let unreadable = false;
@@ -188,24 +200,88 @@ test('native failed read preserves Customer guidance, not authority to write or 
     assert.equal(add.disabled, true);
     const frozen = read(attemptKey), submitted = JSON.parse(frozen);
     assert.deepEqual(submitted.payload, bodies[0]);
-    const retry = () => client.createCheckoutAndStorePending(options(storage, {
-      requestId: submitted.payload.checkout_request_id, fetchImpl,
-    }));
-    await assert.rejects(retry(), error => {
+    assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
       assertCustomerHelp(error);
       return error.storageRecoveryRequired === true;
     });
+    await clickSaveStatus(elements);
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.doesNotMatch(elements.get('#status').textContent, /saved|resume/i);
     assert.deepEqual(writes, []);
     assert.equal(read(attemptKey), frozen);
     unreadable = false;
     storage.setItem = write;
-    await assert.rejects(retry(), error => {
-      assertCustomerHelp(error);
-      return error.storageRecoveryRequired === undefined;
-    });
+    await clickSaveStatus(elements);
+    assert.equal(elements.get('#status').textContent, 'Checkout status saved. Contact the store for help.');
+    assert.ok(elements.get('#save-checkout-status')?.hidden ?? true);
     assert.deepEqual(JSON.parse(read(attemptKey)), {...submitted, recovery: customerHelp});
     assert.equal(bodies.length, 1);
     assert.deepEqual(navigations, []);
+  });
+  const restored = storageFixture();
+  for (const [name, bytes] of storage.data) restored.setItem(name, bytes);
+  await withNativeStorefront(restored, fetchImpl, async ({checkout, elements, navigations}) => {
+    assert.equal(checkout.disabled, true);
+    assert.equal(checkout.textContent, 'Checkout needs assistance');
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.ok(elements.get('#save-checkout-status')?.hidden ?? true);
+    assert.deepEqual(navigations, []);
+  });
+  assert.deepEqual([...restored.data], [...storage.data]);
+  assert.equal(bodies.length, 1);
+});
+
+for (const change of ['replacement', 'known Session', 'missing']) {
+  test(`native Save checkout status cannot overwrite a ${change} attempt`, async () => {
+    const storage = storageFixture(), write = storage.setItem;
+    storage.setItem = (key, value) => {
+      if (key === attemptKey && JSON.parse(value).recovery) return;
+      write(key, value);
+    };
+    let requests = 0;
+    await withNativeStorefront(storage, async () => {
+      requests++;
+      return {ok: false, status: 409, json: async () => ({...customerHelp})};
+    }, async ({add, checkout, elements, navigations}) => {
+      add.listeners.get('click')();
+      await checkout.listeners.get('click')();
+      const record = JSON.parse(storage.getItem(attemptKey));
+      if (change === 'replacement') record.payload.checkout_request_id = 'checkout_' + 'b'.repeat(32);
+      if (change === 'known Session') record.checkout = {sessionId: result.session_id, url: result.checkout_url};
+      if (change === 'missing') storage.removeItem(attemptKey);
+      else write(attemptKey, JSON.stringify(record));
+      const before = [...storage.data], mutations = [];
+      storage.setItem = (key, value) => { mutations.push(key); write(key, value); };
+      await clickSaveStatus(elements, {expectHelp: change !== 'known Session'});
+      assert.deepEqual(mutations, []);
+      assert.deepEqual([...storage.data], before);
+      assert.deepEqual(navigations, []);
+      assert.equal(requests, 1);
+      const message = elements.get('#status').textContent;
+      assert.doesNotMatch(message, /status saved/i);
+      if (change === 'known Session') {
+        assert.match(message, /state changed.*reload/i);
+        assert.equal(elements.get('#save-checkout-status').hidden, true);
+      } else if (change === 'replacement') assert.match(message, /another checkout.*reload/i);
+      else assert.match(message, /Contact the store/);
+    });
+  });
+}
+
+test('native receipt-only assistance does not offer to save a nonexistent record', async () => {
+  const bodies = [];
+  await withNativeStorefront(null, async (_url, request) => {
+    bodies.push(JSON.parse(request.body));
+    return {ok: false, status: 409, json: async () => ({...customerHelp})};
+  }, async ({add, checkout, elements}) => {
+    window.confirm = () => true;
+    add.listeners.get('click')();
+    await checkout.listeners.get('click')();
+    assert.equal(bodies.length, 1);
+    assert.equal(bodies[0].browser_challenge, undefined);
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.ok(elements.get('#save-checkout-status')?.hidden ?? true);
+    assert.equal(checkout.disabled, true);
   });
 });
 
@@ -722,9 +798,11 @@ function nativeReturnDocument() {
     after(node) {
       assert.ok(this.parent,'inserted return content must be attached to the document');
       node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this)+1,0,node);
+      if(node.id)elements.set('#'+node.id,node);
     }
     before(node) {
       node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this),0,node);
+      if(node.id)elements.set('#'+node.id,node);
     }
     reportValidity() { return Boolean(this.value); }
     setAttribute(name,value) { this.attributes[name]=value; }

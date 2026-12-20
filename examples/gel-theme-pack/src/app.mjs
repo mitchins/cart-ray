@@ -59,6 +59,17 @@ function renderCheckoutProgress(){
   if(target){if(target!==checkout)target.tabIndex=-1;target.focus();}
 }
 function bindCheckout(){
+  if(adapter.checkoutRecovery?.guidanceSaveRequired){
+    const save=document.createElement('button');save.type='button';save.id='save-checkout-status';
+    save.className='button secondary';save.textContent='Save checkout status';
+    $('#checkout').after(save);
+    save.addEventListener('click',async()=>{
+      if(busy)return;busy=true;save.disabled=true;
+      try{const result=await adapter.saveCheckoutGuidance();renderCart();message(result.message,true);}
+      catch(error){renderCart();message(error.message,true);}
+      finally{busy=false;const target=$('#message');target.tabIndex=-1;target.focus();}
+    });
+  }
   let emailInput;
   if(adapter.emailRequired){
     const label=document.createElement('label');label.className='field';label.textContent='Email address';

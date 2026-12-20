@@ -4,7 +4,7 @@ import {
   createCheckoutAndStorePending, processCheckoutReturn, pollCheckoutDetails,
   confirmedCheckoutView, expiredCheckoutView, unconfirmedCheckoutView, cancelledCheckoutView,
   loadBrowserAttempt, reconcileBrowserAttempt, checkoutRecoveryPath, browserStorage,
-  checkoutRecoveryMessage, checkoutNeedsStoreHelp,
+  checkoutRecoveryMessage, checkoutNeedsStoreHelp, repairCheckoutAssistance,
 } from './core-storefront.js';
 
 export async function createAdapter(config) {
@@ -21,6 +21,7 @@ export async function createAdapter(config) {
   let attempt=null;
   let attemptReadUnknown=false;
   let assistanceRecovery=null;
+  let guidanceSaveRequestId=null;
   // Reading the attempt again does not establish which saved cart is current.
   let cartRecoveryPending=false;
   const validAttempt = value => value && typeof value.requestId==='string' && /^checkout_[a-f0-9]{32}$/.test(value.requestId)
@@ -116,7 +117,19 @@ export async function createAdapter(config) {
     checkoutLocked:params.get('checkout')==='complete',
     attemptPending:Boolean(attempt)||attemptReadUnknown,
     get cartRecoveryPending(){return cartRecoveryPending;},
-    get checkoutRecovery(){const recovery=assistanceRecovery??attempt?.recovery;return recovery?{message:checkoutRecoveryMessage(recovery),retryAt:recovery.retryAt,requiresStoreHelp:checkoutNeedsStoreHelp(recovery)}:null;},
+    get checkoutRecovery(){const recovery=assistanceRecovery??attempt?.recovery;return recovery?{message:checkoutRecoveryMessage(recovery),retryAt:recovery.retryAt,requiresStoreHelp:checkoutNeedsStoreHelp(recovery),guidanceSaveRequired:Boolean(guidanceSaveRequestId)}:null;},
+    async saveCheckoutGuidance(){
+      try{
+        const result=await repairCheckoutAssistance(source,browserStorage(),guidanceSaveRequestId);
+        guidanceSaveRequestId=null;
+        return result;
+      }finally{
+        try{
+          refreshAttemptState(this);
+          if(!checkoutNeedsStoreHelp(attempt?.recovery))guidanceSaveRequestId=null;
+        }catch{ /* Preserve the repair outcome and keep unreadable state frozen. */ }
+      }
+    },
     getCart(){return products.filter(p=>cart.has(p.product_key)).map(p=>({...p,quantity:cart.get(p.product_key)}));},
     count(){return this.getCart().reduce((n,p)=>n+p.quantity,0);},
     subtotal(){return this.getCart().reduce((n,p)=>n+p.quantity*p.amount_minor,0);},
@@ -214,6 +227,7 @@ export async function createAdapter(config) {
         attempt=null;this.attemptPending=false;
         return result.state?checkoutRecoveryPath(location.pathname,result):result.url;
       }catch(error){
+        if(checkoutNeedsStoreHelp(error.recovery)&&error.storageRecoveryRequired)guidanceSaveRequestId=error.attemptRequestId;
         if(error.checkoutCode==='email_admission'&&error.checkoutAttemptPreserved===false){
           if(releaseLegacyAttempt(submittedRequestId))attempt=null;
           else{
@@ -243,8 +257,8 @@ export async function createAdapter(config) {
           this.checkoutLocked=false;
           if(!attempt && !attemptReadUnknown)history.replaceState(null,'',location.pathname);
           return {state:'cancelled',...cancelledCheckoutView(),
-            ...((attempt||attemptReadUnknown)?{message:checkoutNeedsStoreHelp(attempt?.recovery)
-              ?checkoutRecoveryMessage(attempt.recovery)
+            ...((attempt||attemptReadUnknown)?{message:this.checkoutRecovery?.requiresStoreHelp
+              ?this.checkoutRecovery.message
               :'A previous checkout may still be open. Return to your cart to resume the same request.'}:{})};
         }
         sessionId=recovered.sessionId;
