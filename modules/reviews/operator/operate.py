@@ -155,6 +155,9 @@ def validate_config(config):
             }
         except (CheckoutValidationError, TypeError, ValueError) as error:
             raise ValueError("invalid checkout email policy") from error
+        serialized_policy = json.dumps(config["checkout_email_policy"], separators=(",", ":"))
+        if len(serialized_policy.encode("utf-8")) > 5 * 1024:
+            raise ValueError("checkout email policy secret exceeds the 5KB UTF-8 limit")
     if config.get("invoice_policy") is not None:
         from cartray.errors import CheckoutValidationError
         from cartray.invoice_policy import InvoicePolicy

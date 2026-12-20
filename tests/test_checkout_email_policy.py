@@ -67,8 +67,7 @@ def test_admission_immutable_retry_and_tightening(checkout_service, product):
     with pytest.raises(IdempotencyConflict):
         checkout(service, changed)
     service.email_policy = CheckoutEmailPolicy('deny', domains=('example.com',))
-    with pytest.raises(IdempotencyConflict):
-        checkout(service, request)
+    assert checkout(service, request) == redirect
     assert len(gateway.requests) == 1
     with pytest.raises(sqlite3.IntegrityError):
         service.store.connection.execute('UPDATE orders SET email_admission_json=NULL')
@@ -196,7 +195,7 @@ def test_malformed_server_configuration_is_unavailable_not_buyer_rejection(fixtu
     assert json.loads(body)['code'] == 'checkout_outcome_unresolved'
 
 
-def test_existing_request_denial_is_recoverable_conflict(checkout_service):
+def test_existing_request_recovers_frozen_admission_but_rejects_changed_cart(checkout_service):
     from test_worker import STORE_ENV, FramedTestClient
 
     from cartray.worker import create_app
@@ -208,9 +207,16 @@ def test_existing_request_denial_is_recoverable_conflict(checkout_service):
         return service
     client = FramedTestClient(create_app(factory), env=STORE_ENV)
     payload = {'checkout_request_id': request.checkout_request_id, 'manifest_version': service.catalogue.version,
-               'items': [{'product_key': 'TEST-FREE', 'quantity': 1}], 'email': 'a@example.com'}
+               'items': [{'product_key': item.product_key, 'quantity': item.quantity} for item in request.items],
+               'email': 'a@example.com'}
+    headers = {'cf-connecting-ip': '192.0.2.1'}
+    assert client.request('POST', '/checkout', json_data=payload, headers=headers)[0] == 201
     service.email_policy = CheckoutEmailPolicy('deny', domains=('example.com',))
-    assert client.request('POST', '/checkout', json_data=payload, headers={'cf-connecting-ip':'192.0.2.1'})[0] == 409
+    assert client.request('POST', '/checkout', json_data=payload, headers=headers)[0] == 201
+    changed = {**payload, 'items': [{'product_key': 'TEST-FREE', 'quantity': 1}]}
+    status, _headers, body = client.request('POST', '/checkout', json_data=changed, headers=headers)
+    assert status == 409
+    assert json.loads(body)['code'] == 'idempotency_conflict'
     assert len(gateway.requests) == 1
 
 

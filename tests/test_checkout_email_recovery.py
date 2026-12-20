@@ -3,8 +3,10 @@
 import asyncio
 import json
 import sqlite3
+import sys
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import pytest
@@ -24,6 +26,7 @@ from cartray.stripe import (
     CheckoutMetadataSealer,
     CheckoutMetadataVerifier,
     StripeApiClient,
+    StripeApiError,
     StripeCheckoutGateway,
     _checkout_session_form,
 )
@@ -43,10 +46,12 @@ class Verifier:
 
 
 class Transport:
-    def __init__(self, product, *, lose_customer=False, lose_session=False, lose_seal=False, mismatch=False):
+    def __init__(self, product, *, lose_customer=False, lose_session=False, lose_seal=False, mismatch=False,
+                 customer_status=200):
         self.product = product
         self.lose_customer, self.lose_session, self.lose_seal = lose_customer, lose_session, lose_seal
         self.mismatch = mismatch
+        self.customer_status = customer_status
         self.calls = []
         self.customer = None
         self.raw = None
@@ -55,6 +60,8 @@ class Transport:
         form = {k: v[0] for k, v in parse_qs(body or '').items()}
         self.calls.append((method, path, dict(headers), form))
         if path == '/v1/customers' and method == 'POST':
+            if self.customer_status != 200:
+                return self.customer_status, {'error': {'message': 'synthetic provider failure'}}
             self.customer = {'id': 'cus_synthetic', 'email': form['email']}
             if self.lose_customer:
                 self.lose_customer = False
@@ -133,6 +140,74 @@ def test_customer_loss_replays_identical_request_before_session_freeze(backend, 
     assert len(transport.posts('/v1/checkout/sessions')) == 1
 
 
+@pytest.mark.parametrize('status', [500, 502, 503])
+def test_customer_server_error_requires_reconciliation_with_original_preparation(backend, fixture_catalogue, status):
+    service, request, transport = setup(backend, fixture_catalogue, customer_status=status)
+    for _ in range(2):
+        with pytest.raises(CheckoutRecoveryRequired, match='checkout_outcome_unresolved') as caught:
+            run(service.checkout(request))
+        assert caught.value.attempt_state == 'prepared'
+        assert caught.value.retryable is False
+        assert caught.value.retry_after_seconds is None
+        assert isinstance(caught.value.__cause__, StripeApiError)
+        assert caught.value.__cause__.status == status
+    first, second = transport.posts('/v1/customers')
+    assert first[2]['Idempotency-Key'] == second[2]['Idempotency-Key']
+    assert first[3] == second[3] == {'email': 'a@example.com'}
+    for table in ('orders', 'checkout_sessions', 'checkout_customer_preparations'):
+        assert backend[1].execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 1
+    for table in ('checkout_customer_bindings', 'checkout_creation_attempts'):
+        assert backend[1].execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
+    assert not transport.posts('/v1/checkout/sessions')
+
+
+def test_customer_rate_limit_retains_bounded_identical_retry(backend, fixture_catalogue):
+    service, request, transport = setup(backend, fixture_catalogue, customer_status=429)
+    with pytest.raises(CheckoutRecoveryRequired, match='checkout_retryable_pre_submission') as caught:
+        run(service.checkout(request))
+    assert caught.value.retryable is True
+    transport.customer_status = 200
+    assert run(service.checkout(request)).session_id == 'cs_test_email'
+    first, second = transport.posts('/v1/customers')
+    assert first[2]['Idempotency-Key'] == second[2]['Idempotency-Key']
+    assert first[3] == second[3]
+
+
+@pytest.mark.parametrize('status', [429, 500, 502, 503])
+@pytest.mark.parametrize('body_kind', ['html', 'empty', 'null', 'array'])
+def test_customer_worker_http_errors_preserve_recovery_authority(
+        backend, fixture_catalogue, monkeypatch, status, body_kind):
+    from cartray.workers_transport import WorkersFetchTransport
+
+    calls = []
+
+    async def json_body():
+        if body_kind in {'html', 'empty'}:
+            raise ValueError('non-JSON response')
+        return None if body_kind == 'null' else []
+
+    async def fetch(url, **kwargs):
+        assert url == 'https://api.stripe.com/v1/customers'
+        calls.append(kwargs)
+        return SimpleNamespace(status=status, json=json_body)
+
+    monkeypatch.setitem(sys.modules, 'workers', SimpleNamespace(fetch=fetch))
+    service, request, _transport = setup(backend, fixture_catalogue)
+    client = replace(service.gateway.client, transport=WorkersFetchTransport())
+    service.gateway = replace(service.gateway, client=client)
+    code = 'checkout_retryable_pre_submission' if status == 429 else 'checkout_outcome_unresolved'
+    for _ in range(2):
+        with pytest.raises(CheckoutRecoveryRequired, match=code) as caught:
+            run(service.checkout(request))
+        assert caught.value.attempt_state == 'prepared'
+        assert caught.value.retryable is (status == 429)
+        assert caught.value.retry_after_seconds == (2 if status == 429 else None)
+    assert calls[0]['body'] == calls[1]['body']
+    assert calls[0]['headers']['Idempotency-Key'] == calls[1]['headers']['Idempotency-Key']
+    assert backend[1].execute('SELECT count(*) FROM checkout_customer_preparations').fetchone()[0] == 1
+    assert backend[1].execute('SELECT count(*) FROM checkout_creation_attempts').fetchone()[0] == 0
+
+
 @pytest.mark.parametrize('elapsed,allowed', [(23*3600-1, True), (23*3600, False), (24*3600, False), (-1, False)])
 def test_customer_replay_uses_original_cutoff_not_retry_time(backend, fixture_catalogue, monkeypatch, elapsed, allowed):
     now = [1000000]
@@ -161,6 +236,12 @@ def test_current_authorization_prevents_fresh_work_on_retry(backend, fixture_cat
     with pytest.raises(CheckoutRecoveryRequired):
         run(service.checkout(request))
     before = len(transport.calls)
+    preflights = []
+
+    async def observe_preflight(*args):
+        preflights.append(args)
+
+    service.invoice_preflight = observe_preflight
     if change == 'price':
         product = fixture_catalogue.product('TEST-TEMPLATE')
         service.catalogue = Catalogue('sha256:changed', {**fixture_catalogue.products,
@@ -172,9 +253,11 @@ def test_current_authorization_prevents_fresh_work_on_retry(backend, fixture_cat
             from cartray.errors import CheckoutValidationError
             raise CheckoutValidationError('recorded invoice policy rejected')
         service.invoice_preflight = reject
-    with pytest.raises((CheckoutRecoveryRequired, IdempotencyConflict)):
+    with pytest.raises(CheckoutRecoveryRequired, match='checkout_authorization_blocked') as caught:
         run(service.checkout(request))
+    assert caught.value.retryable is False
     assert len(transport.calls) == before
+    assert preflights == []
 
 
 def test_unknown_session_never_replays_customer_or_session(backend, fixture_catalogue):
@@ -187,13 +270,19 @@ def test_unknown_session_never_replays_customer_or_session(backend, fixture_cata
 
 
 @pytest.mark.parametrize('product,invoice', [('TEST-TEMPLATE', False), ('TEST-TEMPLATE', True), ('TEST-FREE', False)])
-def test_known_session_recovers_without_current_prices(backend, fixture_catalogue, monkeypatch, product, invoice):
+@pytest.mark.parametrize('issued', [False, True])
+def test_known_session_recovers_without_current_prices_or_admission(
+        backend, fixture_catalogue, monkeypatch, product, invoice, issued):
     now = [1000000]
     monkeypatch.setattr('time.time', lambda: now[0])
-    service, request, transport = setup(backend, fixture_catalogue, product, invoice=invoice, lose_seal=True)
-    with pytest.raises(CheckoutRecoveryRequired, match='checkout_resume_pending'):
+    service, request, transport = setup(backend, fixture_catalogue, product, invoice=invoice, lose_seal=not issued)
+    if issued:
         run(service.checkout(request))
+    else:
+        with pytest.raises(CheckoutRecoveryRequired, match='checkout_resume_pending'):
+            run(service.checkout(request))
     service.catalogue = Catalogue('sha256:removed', {})
+    service.email_policy = CheckoutEmailPolicy('deny', domains=('example.com',))
     now[0] += 24 * 3600
     assert run(service.checkout(request)).session_id == 'cs_test_email'
     assert len(transport.posts('/v1/customers')) == len(transport.posts('/v1/checkout/sessions')) == 1
@@ -501,8 +590,7 @@ def test_omitted_email_resumes_frozen_admission_without_changing_customer(backen
         run(service.checkout(replace(request, email='other@example.com')))
     service.email_policy = CheckoutEmailPolicy('deny', domains=('example.com',))
     before = len(transport.calls)
-    with pytest.raises(IdempotencyConflict):
-        run(service.checkout(replace(request, email=None)))
+    assert run(service.checkout(replace(request, email=None))).session_id == 'cs_test_email'
     assert len(transport.calls) == before
 
 

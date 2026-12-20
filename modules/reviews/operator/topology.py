@@ -315,6 +315,8 @@ def secret_bindings(installation, role):
 
             policy = json.dumps(installation.config["checkout_email_policy"], separators=(",", ":"))
             CheckoutEmailPolicy.from_json(policy)
+            if len(policy.encode("utf-8")) > 5 * 1024:
+                raise ValueError("checkout email policy secret exceeds the 5KB UTF-8 limit")
             result["CARTRAY_CHECKOUT_EMAIL_POLICY"] = policy
         result.update(
             STRIPE_API_KEY=credentials["stripe_test_key"],

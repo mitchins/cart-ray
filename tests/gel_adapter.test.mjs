@@ -125,6 +125,74 @@ test('missing GEL email writes neither attempt and leaves the cart editable',asy
   assert.equal(posts,0);assert.equal(adapter.quantity('ACORN-KIT',2),true);
 });
 
+test('GEL saved Session reconciles blank email without a POST',async()=>{
+  let posts=0,reads=0,state='pending';
+  const transport=async(url,init)=>{
+      if(String(url).endsWith('/catalogue'))return {ok:true,json:async()=>catalogue};
+      if(init?.method==='POST'){
+        posts++;return {ok:true,status:201,json:async()=>({session_id:'cs_test_blank_email',checkout_url:'https://checkout.stripe.com/saved'})};
+      }
+      assert.match(String(url),/checkout-status/);reads++;
+      return {ok:true,json:async()=>({state})};
+  };
+  await withGelBoot(async({submit,navigations})=>{
+    state='confirmed';const before=reads;
+    await submit('');
+    assert.equal(posts,1);assert.equal(reads,before+1);
+    assert.match(navigations.at(-1),/checkout=complete.*cs_test_blank_email/);
+  },async()=>{
+    globalThis.fetch=transport;
+    const adapter=await (await freshAdapter())(presentation);
+    await adapter.checkout({email:'buyer@example.test'});
+  });
+});
+
+test('GEL pending saved Session reads status before blank-email refusal without replacing the attempt',async()=>{
+  const {storage,data}=setup();window.CARTRAY_STOREFRONT.checkoutEmailRequired=true;
+  let posts=0,reads=0;
+  globalThis.fetch=async(url,init)=>{
+    if(String(url).endsWith('/catalogue'))return {ok:true,json:async()=>catalogue};
+    if(init?.method==='POST'){
+      posts++;
+      assert.equal(posts,1,'blank-email resume must not POST');
+      return {ok:true,status:201,json:async()=>({session_id:'cs_test_pending_blank_email',checkout_url:'https://checkout.stripe.com/saved'})};
+    }
+    assert.match(String(url),/checkout-status\?session_id=cs_test_pending_blank_email/);
+    assert.equal(init?.method??'GET','GET');reads++;
+    return {ok:true,json:async()=>({state:'pending'})};
+  };
+  let adapter=await (await freshAdapter())(presentation);adapter.add('ACORN-KIT');
+  await adapter.checkout({email:'buyer@example.test'});
+  adapter=await (await freshAdapter())(presentation);
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+  const original=storage.getItem(key),before=[...data],beforeReads=reads;
+  assert.equal(JSON.parse(original).checkout.sessionId,'cs_test_pending_blank_email');
+  await assert.rejects(adapter.checkout({email:''}),error=>{
+    assert.equal(reads,beforeReads+1,'read-only reconciliation must precede email validation');
+    assert.equal(error.checkoutEmailValidation,true);assert.match(error.message,/Email is required/);return true;
+  });
+  assert.equal(posts,1);assert.equal(storage.getItem(key),original);assert.deepEqual([...data],before);
+  assert.equal(adapter.attemptPending,true);assert.equal(adapter.checkoutLocked,false);
+});
+
+test('null-storage fresh refusal retains editable cart and permits corrected retry',async()=>{
+  setup();Object.defineProperty(window,'localStorage',{value:null,configurable:true});
+  window.CARTRAY_STOREFRONT.checkoutEmailRequired=true;
+  const adapter=await (await freshAdapter())(presentation);adapter.add('ACORN-KIT');
+  let posts=0;
+  globalThis.fetch=async(_url,init)=>{
+    assert.equal(JSON.parse(init.body).items[0].quantity,1);posts++;
+    return posts===1?{ok:false,status:400,json:async()=>({code:'email_admission'})}:
+      {ok:true,status:201,json:async()=>({session_id:'cs_test_null_retry',checkout_url:'https://checkout.stripe.com/retry'})};
+  };
+  await assert.rejects(adapter.checkout({receiptOnly:true,email:'wrong@outside.test'}),error=>{
+    assert.equal(error.preserve_attempt,false);assert.equal(error.storageRecoveryRequired,undefined);return true;
+  });
+  assert.equal(adapter.count(),1);assert.equal(adapter.cartRecoveryPending,false);assert.equal(adapter.attemptPending,false);
+  assert.equal(await adapter.checkout({receiptOnly:true,email:'right@example.test'}),'https://checkout.stripe.com/retry');
+  assert.equal(posts,2);
+});
+
 for(const mode of ['throw','noop','readback'])test(`GEL legacy retirement ${mode} reports preservation and storage recovery`,async()=>{
   const {storage}=setup();window.CARTRAY_STOREFRONT.checkoutEmailRequired=true;
   const adapter=await (await freshAdapter())(presentation);adapter.add('ACORN-KIT');
@@ -158,9 +226,10 @@ for(const mode of ['throw','noop','readback'])test(`GEL legacy retirement ${mode
   }
 });
 
-async function withGelBoot(inspect){
+async function withGelBoot(inspect,prepare=async()=>{}){
   const {storage,data}=setup();window.CARTRAY_STOREFRONT.checkoutEmailRequired=true;
   storage.setItem('cartray.cart.v1',JSON.stringify({catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]}));
+  await prepare(storage);
   const reload=await mkdtemp(`${dir}/boot-`);
   for(const [from,to] of [['examples/gel-theme-pack/src/app.mjs','app.mjs'],['examples/gel-theme-pack/src/gallery.mjs','gallery.mjs'],['examples/gel-theme-pack/src/cartray-adapter.mjs','adapter.mjs'],['storefront/app.js','core-storefront.js']])
     await copyFile(new URL(`../${from}`,import.meta.url),`${reload}/${to}`);
@@ -260,6 +329,8 @@ test('same-page timeout and typed admission rejection permit corrected email wit
   await assert.rejects(adapter.checkout({email:'wrong@outside.test'}),error=>{
     assert.equal(error.code,'email_admission');assert.equal(error.preserve_attempt,true);
     assert.equal(error.checkoutAttemptPreserved,true);assert.match(error.message,/email address cannot be used/);
+    assert.match(error.message,/check or correct your email address/);
+    assert.doesNotMatch(error.message,/original email/);
     assert.doesNotMatch(error.message,/outcome is not yet known/);return true;
   });
   assert.deepEqual(JSON.parse(storage.getItem(key)).payload,original);

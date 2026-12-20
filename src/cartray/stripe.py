@@ -18,6 +18,10 @@ from .stripe_recovery import StripeRecoveryMixin
 class StripeApiError(RuntimeError):
     """A Stripe response could not be used to create a trusted checkout."""
 
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 class ProjectionSealError(RuntimeError):
     """A server-authored CartRay projection could not be sealed safely."""
@@ -206,8 +210,9 @@ class StripeApiClient:
         request_headers["Stripe-Version"] = STRIPE_API_VERSION
         status, payload = await self.transport.request(method, path, headers=request_headers, body=body)
         if not 200 <= status < 300:
-            message = payload.get("error", "Stripe request failed")
-            raise StripeApiError(f"Stripe API {method} {path} failed: {message!r}")
+            message = (payload.get("error", "Stripe request failed")
+                       if isinstance(payload, Mapping) else "Stripe request failed")
+            raise StripeApiError(f"Stripe API {method} {path} failed: {message!r}", status=status)
         return payload
 
 

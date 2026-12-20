@@ -41,7 +41,8 @@ export async function createAdapter(config) {
     return null;
   }
   function releaseLegacyAttempt(requestId){
-    if(typeof requestId!=='string'||!storage)return false;
+    if(typeof requestId!=='string')return false;
+    if(!storage)return attempt?.requestId===requestId;
     try{
       const saved=JSON.parse(storage?.getItem(attemptKey)||'null');
       if(saved===null)return true;
@@ -133,10 +134,6 @@ export async function createAdapter(config) {
       storage=browserStorage();
       if(this.checkoutLocked || !this.checkoutEnabled)throw new Error('Checkout is not available.');
       if(expectedAttemptId!==undefined&&(!receiptOnly||typeof expectedAttemptId!=='string'))throw new Error('Checkout is not available.');
-      if(source.checkoutEmailRequired===true&&(typeof email!=='string'||!email.trim())){
-        const error=new Error('Email is required for checkout.');
-        error.checkoutEmailValidation=true;throw error;
-      }
       const permission=this.permissionEnabled?this.state.permission:false;
       // Null is an explicit fresh Checkout; a request ID is the displayed Resume intent.
       const intentId=expectedAttemptId??attempt?.requestId??null;
@@ -191,6 +188,10 @@ export async function createAdapter(config) {
         }
         refreshAttemptState(this);
         checkIntent();checkLegacySnapshot();
+        if(source.checkoutEmailRequired===true&&(typeof email!=='string'||!email.trim())){
+          const error=new Error('Email is required for checkout.');
+          error.checkoutEmailValidation=true;throw error;
+        }
         const expectedRequestId=attempt?.browserAttempt?intentId:null;
         if(!attempt){
           if(!selectedCart.size)throw new Error('Checkout is not available.');

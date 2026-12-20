@@ -451,7 +451,7 @@ export function checkoutRecoveryMessage(recovery) {
   };
   const message = messages[recovery?.code] ?? "Your checkout outcome is not yet known. Your original checkout is saved. You can resume the same request.";
   if (recovery?.code === 'email_admission' && recovery.preserve_attempt) {
-    return `${message} Your saved checkout request is retained; use its original email address to resume it.`;
+    return `${message} Your saved checkout request is retained; check or correct your email address and resume the same request.`;
   }
   return recovery?.retryable ? `${message} Try the same checkout again in ${Math.max(0, Math.ceil(((recovery.retryAt ?? Date.now()) - Date.now()) / 1000))} seconds.` : message;
 }

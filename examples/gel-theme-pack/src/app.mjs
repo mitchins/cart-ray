@@ -66,7 +66,7 @@ function bindCheckout(){
     label.append(emailInput);$('#checkout').before(label);
   }
   $('#checkout').addEventListener('click',async()=>{
-    if(emailInput&&!emailInput.reportValidity())return;
+    if(emailInput&&!adapter.attemptPending&&!emailInput.reportValidity())return;
     if(emailInput)checkoutEmail=emailInput.value;
     if(busy)return; busy=true;$('#checkout').disabled=true;
     try{

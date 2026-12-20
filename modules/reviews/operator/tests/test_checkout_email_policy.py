@@ -13,6 +13,70 @@ from topology import graph, secret_bindings
 POLICY = {'mode': 'allow', 'addresses': ['buyer@example.test'], 'domains': ['sandbox.test']}
 
 
+@pytest.mark.parametrize('size', [5120, 5121])
+def test_policy_secret_serialized_size_boundary(tmp_path, size):
+    install = planned(tmp_path)
+    vault = install.vault(create=True) | {'webhook_secret': 'whsec_offline'}
+    install.vault = lambda: vault
+    install.credentials = {'stripe_test_key': 'sk_test_offline'}
+    policy = {'mode': 'allow', 'domains': ['a.test']}
+    encoded = json.dumps(policy, separators=(',', ':'))
+    # Duplicate rules normalize away, but still consume serialized secret bytes.
+    count, extra = divmod(size - len(encoded.encode('utf-8')), 9)
+    policy['domains'] += ['a.test'] * count
+    policy['domains'][0] = 'a' * (extra + 1) + '.test'
+    install.config['checkout_email_policy'] = policy
+    if size > 5120:
+        with pytest.raises(ValueError, match='5KB UTF-8 limit'):
+            secret_bindings(install, 'source')
+    else:
+        bindings = secret_bindings(install, 'source')
+        value = next(item['text'] for item in bindings if item['name'] == 'CARTRAY_CHECKOUT_EMAIL_POLICY')
+        assert len(value.encode('utf-8')) == size
+
+
+def test_large_valid_domain_list_rejected_by_config_preflight(tmp_path):
+    install = planned(tmp_path)
+    config = install.config | {
+        'checkout_email_policy': {'mode': 'allow', 'domains': [f'd{i:04d}.example.test' for i in range(400)]}
+    }
+    with pytest.raises(ValueError, match='5KB UTF-8 limit'):
+        operations.validate_config(config)
+
+
+@pytest.mark.parametrize('size', [5120, 5121])
+def test_normalized_policy_preflight_matches_binding_size(tmp_path, size):
+    install = planned(tmp_path)
+    policy = {'mode': 'allow', 'addresses': [],
+              'domains': [f'd{i:04d}.example.test' for i in range(240)]}
+    length = len(json.dumps(policy, separators=(',', ':')).encode('utf-8'))
+    policy['domains'][0] = 'x' * (size - length) + policy['domains'][0]
+    assert len(json.dumps(policy, separators=(',', ':')).encode('utf-8')) == size
+    config = install.config | {'checkout_email_policy': policy}
+    if size > 5120:
+        with pytest.raises(ValueError, match='5KB UTF-8 limit'):
+            operations.validate_config(config)
+    else:
+        install.config = operations.validate_config(config)
+        vault = install.vault(create=True) | {'webhook_secret': 'whsec_offline'}
+        install.vault = lambda: vault
+        install.credentials = {'stripe_test_key': 'sk_test_offline'}
+        expected = json.dumps(install.config['checkout_email_policy'], separators=(',', ':'))
+        bindings = secret_bindings(install, 'source')
+        value = next(item['text'] for item in bindings if item['name'] == 'CARTRAY_CHECKOUT_EMAIL_POLICY')
+        assert value == expected
+        assert len(value.encode('utf-8')) == 5120
+
+
+def test_preflight_measures_normalized_not_raw_policy(tmp_path):
+    policy = {'mode': 'allow', 'domains': ['EXAMPLE.TEST'] * 600}
+    assert len(json.dumps(policy, separators=(',', ':')).encode('utf-8')) > 5120
+    config = operations.validate_config(planned(tmp_path).config | {'checkout_email_policy': policy})
+    assert config['checkout_email_policy'] == {
+        'mode': 'allow', 'addresses': [], 'domains': ['example.test'],
+    }
+
+
 @pytest.mark.parametrize('value', [False, '', '{}', {}, {'mode': 'allow'},
     POLICY | {'mode': 'whitelist'}, POLICY | {'extra': True},
     POLICY | {'addresses': 'buyer@example.test'}, POLICY | {'domains': ['*.test']},

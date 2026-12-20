@@ -169,6 +169,7 @@ class CheckoutService:
         if attempt["phase"] == "prepared":
             try:
                 await self._load_catalogue()
+                self._authorize_creation(order)
                 if not new_order and order.invoice_policy_json is not None and self.invoice_preflight is not None:
                     await self.invoice_preflight(InvoicePolicy.from_json(order.invoice_policy_json), spec.line_items)
                 self._authorize_creation(order)
@@ -274,8 +275,8 @@ class CheckoutService:
             if frozen is not None:
                 validate_admission(frozen)
                 admitted = json.loads(frozen)["email"]
-                if self.email_policy is not None:
-                    self.email_policy.admit(admitted)
+                # Recovery keeps the frozen admission. Current policy is still
+                # required by _authorize_creation before any new Session POST.
                 if request.email is not None:
                     claimed = email(request.email.strip() if isinstance(request.email, str) else request.email)
                     if claimed != admitted:
@@ -336,6 +337,8 @@ class CheckoutService:
                 nonce=shell["projection_nonce"]))
             prepared = self._prepare_session(order, spec)
             return await ledger.prepare_customer_session(order, prepared, now=int(time.time()))
+        except CheckoutRecoveryRequired:
+            raise
         except CheckoutValidationError as error:
             raise CheckoutRecoveryRequired("checkout_authorization_blocked", "prepared") from error
         except (SettlementInconsistency, ValueError, TypeError, KeyError) as error:

@@ -6,7 +6,7 @@ from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-from .errors import SettlementInconsistency
+from .errors import CheckoutRecoveryRequired, SettlementInconsistency
 from .invoice_policy import InvoicePolicy
 from .models import CheckoutRecoveryStatus, CheckoutRedirect
 
@@ -100,8 +100,16 @@ class StripeRecoveryMixin:
             age = time.time() - preparation["prepared_at"]
             if not 0 <= age < 23 * 3600:
                 raise SettlementInconsistency("Customer replay window elapsed; operator reconciliation required")
-            customer = await self.client.post("/v1/customers", request["form"],
-                                              idempotency_key=request["idempotency_key"])
+            from .stripe import StripeApiError
+            try:
+                customer = await self.client.post("/v1/customers", request["form"],
+                                                  idempotency_key=request["idempotency_key"])
+            except StripeApiError as error:
+                # API v1 can cache a 5xx under this key. Preserve preparation for
+                # operator reconciliation, not an automatic two-second retry.
+                if error.status is not None and 500 <= error.status < 600:
+                    raise CheckoutRecoveryRequired("checkout_outcome_unresolved", "prepared") from error
+                raise
         else:
             customer = await self.client.get(f"/v1/customers/{customer_id}", {})
         found = customer.get("id")
