@@ -56,8 +56,9 @@ not establish a known Session or a failed payment. A Customer 429 remains a
 bounded identical retry; network timeout and known-Session recovery retain their
 existing distinct behavior.
 
-Customer-facing guidance for this `prepared` nonretryable unresolved outcome must say the
-original checkout is saved and to contact the store. It must not invite another
+Customer-facing guidance for this `prepared` nonretryable unresolved outcome must
+direct the buyer to contact the store without promising browser persistence:
+receipt-only checkout may have no saved browser record. It must not invite another
 checkout/resume, claim payment failed or clear the saved attempt. This is a
 presentation rule, not new provider-creation authority or a relaxation of the
 legacy-session activation gate above.
@@ -65,6 +66,14 @@ Native and GEL checkout controls show disabled assistance rather than a Resume
 call to action for this state, including restored/empty-cart views.
 The shared client rechecks this state under its browser lock before submission,
 so an older tab cannot override another tab's saved assistance response.
+If saving assistance failed, a subsequent call under that lock repairs only the
+guidance on the same validated durable attempt. It keeps the contact-store
+message, even if storage still fails, and sends no checkout POST. Already-durable
+assistance is not rewritten. Reloading after successful repair retains assistance.
+This repair requires a subsequent same-client call; restoring storage alone does
+not trigger it. The disabled assistance control is not a repair action. A reload
+before repair can still lose memory-only guidance; do not claim automatic
+buyer-facing storage recovery from this path.
 Browser-only lost-response uncertainty retains same-request recovery guidance;
 it is not itself positive evidence of a provider-declared Customer error.
 

@@ -112,6 +112,7 @@ function readBrowserAttempt(configuration, storage) {
     throw error;
   }
   let attempt = attemptsFor(storage).get(key);
+  let storedAttempt;
   const durable = raw !== null && raw !== undefined;
   if (durable) {
     let saved;
@@ -122,6 +123,7 @@ function readBrowserAttempt(configuration, storage) {
           !(typeof saved.checkout.url === "string" || ["pending", "confirmed", "expired"].includes(saved.checkout.state))))) {
       throw new Error("A previous checkout needs receipt recovery.");
     }
+    storedAttempt = saved;
     if (attempt?.payload.checkout_request_id === saved.payload.checkout_request_id) {
       if (JSON.stringify(saved.payload) !== JSON.stringify(attempt.payload) || saved.verifier !== attempt.verifier ||
           saved.catalogueVersion !== attempt.catalogueVersion || saved.revision !== attempt.revision ||
@@ -156,7 +158,7 @@ function readBrowserAttempt(configuration, storage) {
   if (attempt?.recovery !== undefined) attempt.recovery = savedRecovery(attempt.recovery);
   if (attempt?.checkout) delete attempt.recovery;
   if (attempt) attemptsFor(storage).set(key, attempt);
-  return { attempt: attempt ?? null, durable };
+  return { attempt: attempt ?? null, durable, storedAttempt };
 }
 
 function retireBrowserAttempt(configuration, storage, sessionId, requestId) {
@@ -446,7 +448,7 @@ export function checkoutNeedsStoreHelp(recovery) {
 
 export function checkoutRecoveryMessage(recovery) {
   if (checkoutNeedsStoreHelp(recovery)) {
-    return "Your checkout outcome is not yet known. Your original checkout is saved. Contact the store for help.";
+    return "Your checkout outcome is not yet known. Contact the store for help.";
   }
   const messages = {
     email_admission: "This email address cannot be used for checkout. Check the address and try again.",
@@ -471,11 +473,20 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
   const submittedCart = new Map(cart);
   const submittedRevision = revision;
   return withAttemptLock(key, async () => {
-    let { attempt, durable } = readBrowserAttempt(configuration, storage);
+    let { attempt, durable, storedAttempt } = readBrowserAttempt(configuration, storage);
     const uncertainAttempt = legacyAttempt || attempt?.phase === 'submitted' || Boolean(attempt?.checkout);
     // Another tab may have received assistance guidance after this tab rendered.
     if (!attempt?.checkout && checkoutNeedsStoreHelp(attempt?.recovery)) {
       const error = new Error(checkoutRecoveryMessage(attempt.recovery));
+      if (uncertainStorageAttempts.has(attempt) && storedAttempt) {
+        try {
+          // Repair guidance only, never stale checkout authority or another attempt.
+          if (!checkoutNeedsStoreHelp(savedRecovery(storedAttempt.recovery))) {
+            saveReadback(storage, key, { ...storedAttempt, recovery: attempt.recovery });
+          }
+          uncertainStorageAttempts.delete(attempt);
+        } catch { error.storageRecoveryRequired = true; }
+      }
       error.recovery = attempt.recovery;
       Object.assign(error, attempt.recovery);
       throw error;
@@ -633,7 +644,13 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
         recoveryWaits.delete(attempt);
         attempt.recovery = error.recovery ?? conservativeRecovery();
         error.recovery = attempt.recovery;
-        if (durable || attempt.verifier) saveBrowserAttempt(storage, key, attempt, true);
+        if (durable || attempt.verifier) {
+          try { saveBrowserAttempt(storage, key, attempt, true); } catch (storageError) {
+            if (!checkoutNeedsStoreHelp(attempt.recovery)) throw storageError;
+            error.storageRecoveryRequired = true;
+            error.message = checkoutRecoveryMessage(attempt.recovery);
+          }
+        }
         throw error;
       }
       delete attempt.recovery;

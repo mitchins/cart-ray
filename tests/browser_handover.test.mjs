@@ -41,11 +41,96 @@ test('non-retryable prepared guidance preserves the attempt and directs the buye
     assert.equal(saved.recovery.attempt_state, 'prepared');
     assert.equal(saved.recovery.retryable, false);
     const message = checkoutRecoveryMessage(saved.recovery);
-    assert.match(message, /original checkout is saved/);
+    assert.doesNotMatch(message, /saved/i);
     assert.match(message, /Contact the store/);
     assert.doesNotMatch(message, /resume|try again|payment (?:has )?failed|new checkout/i);
     assert.equal(storage.getItem(attemptKey), bytes);
     assert.equal(posts, 1, 'rendering or reloading guidance must not POST another checkout');
+});
+
+const customerHelp = {
+  code: 'checkout_outcome_unresolved', attempt_state: 'prepared', preserve_attempt: true, retryable: false,
+};
+
+function assertCustomerHelp(error) {
+  assert.deepEqual(error.recovery, customerHelp);
+  assert.match(error.message, /Contact the store/);
+  assert.doesNotMatch(error.message, /saved|resume|try again|new checkout/i);
+  assert.equal(error.preserve_attempt, true);
+  assert.equal(error.retryable, false);
+}
+
+for (const mode of ['throw', 'silent']) for (const repeatFailure of [false, true]) {
+  test(`native repairs only Customer assistance after ${mode} write failure (repeat: ${repeatFailure})`, async () => {
+    const storage = storageFixture(), write = storage.setItem, bodies = [];
+    const config = {...configuration, checkoutEmailRequired: true};
+    let blocked = true, guidanceWrites = 0;
+    storage.setItem = (key, value) => {
+      if (key === attemptKey && JSON.parse(value).recovery) {
+        guidanceWrites++;
+        if (blocked) {
+          if (mode === 'throw') throw new Error('storage unavailable');
+          return;
+        }
+      }
+      write(key, value);
+    };
+    const fetchImpl = async (_url, request) => {
+      bodies.push(JSON.parse(request.body));
+      return {ok: false, status: 409, json: async () => ({...customerHelp})};
+    };
+    const opts = options(storage, {configuration: config, email: 'buyer@example.test', fetchImpl});
+    const expectHelp = () => assert.rejects(createCheckoutAndStorePending(opts), error => {
+      assertCustomerHelp(error);
+      assert.equal(error.storageRecoveryRequired, blocked ? true : undefined);
+      return true;
+    });
+    await expectHelp();
+    const submitted = JSON.parse(storage.getItem(attemptKey));
+    assert.equal(submitted.phase, 'submitted');
+    assert.equal(submitted.recovery, undefined);
+    assert.equal(submitted.payload.checkout_request_id, opts.requestId);
+    assert.deepEqual(bodies, [{...submitted.payload, email: opts.email}]);
+    // A durable-only field distinguishes a guidance patch from rewriting the in-memory attempt.
+    const durable = {...submitted, marker: 'retain-on-repair'};
+    write(attemptKey, JSON.stringify(durable));
+    if (repeatFailure) {
+      await expectHelp();
+      assert.equal(storage.getItem(attemptKey), JSON.stringify(durable));
+    }
+    blocked = false;
+    await expectHelp();
+    const repaired = storage.getItem(attemptKey);
+    assert.deepEqual(JSON.parse(repaired), {...durable, recovery: customerHelp});
+    await expectHelp();
+    assert.equal(guidanceWrites, repeatFailure ? 3 : 2, 'durable guidance is not rewritten');
+    await withNativeStorefront(storage, fetchImpl, async ({checkout, elements, navigations}) => {
+      assert.equal(checkout.disabled, true);
+      assert.equal(checkout.textContent, 'Checkout needs assistance');
+      assert.match(elements.get('#status').textContent, /Contact the store/);
+      assert.deepEqual(navigations, []);
+    }, '', config);
+    assert.equal(storage.getItem(attemptKey), repaired);
+    assert.equal(bodies.length, 1);
+  });
+}
+
+test('native receipt-only Customer assistance never claims that a volatile attempt is saved', async () => {
+  const client = await import('../storefront/app.js?receipt-only-customer-help');
+  const bodies = [];
+  const opts = options(null, {receiptOnly: true, fetchImpl: async (_url, request) => {
+    bodies.push(JSON.parse(request.body));
+    return {ok: false, status: 409, json: async () => ({...customerHelp})};
+  }});
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(client.createCheckoutAndStorePending(opts), error => {
+      assertCustomerHelp(error);
+      return true;
+    });
+  }
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].browser_challenge, undefined);
+  assert.deepEqual(client.loadBrowserAttempt(configuration, null).payload, bodies[0]);
 });
 
 test('browser-only lost-response uncertainty keeps same-request recovery guidance', () => {

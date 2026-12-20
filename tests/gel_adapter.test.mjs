@@ -229,7 +229,7 @@ for(const mode of ['throw','noop','readback'])test(`GEL legacy retirement ${mode
 async function withGelBoot(inspect,prepare=async()=>{}){
   const {storage,data}=setup();window.CARTRAY_STOREFRONT.checkoutEmailRequired=true;
   storage.setItem('cartray.cart.v1',JSON.stringify({catalogueVersion:catalogue.version,revision:1,items:[['ACORN-KIT',1]]}));
-  await prepare(storage);
+  await prepare(storage,data);
   const reload=await mkdtemp(`${dir}/boot-`);
   for(const [from,to] of [['examples/gel-theme-pack/src/app.mjs','app.mjs'],['examples/gel-theme-pack/src/gallery.mjs','gallery.mjs'],['examples/gel-theme-pack/src/cartray-adapter.mjs','adapter.mjs'],['storefront/app.js','core-storefront.js']])
     await copyFile(new URL(`../${from}`,import.meta.url),`${reload}/${to}`);
@@ -308,6 +308,89 @@ test('actual GEL boot directs non-retryable Customer recovery to the store witho
     assert.deepEqual(navigations,[]);
     assert.equal(posts,1);
   });
+});
+
+const customerHelp = {
+  code: 'checkout_outcome_unresolved', attempt_state: 'prepared', preserve_attempt: true, retryable: false,
+};
+
+function assertCustomerHelp(error) {
+  assert.deepEqual(error.recovery, customerHelp);
+  assert.match(error.message, /Contact the store/);
+  assert.doesNotMatch(error.message, /saved|resume|try again|new checkout/i);
+  return true;
+}
+
+for (const mode of ['throw', 'silent']) test(`GEL repairs ${mode} Customer assistance writes before fresh boot`, async () => {
+  const bodies = [];
+  let repaired;
+  await withGelBoot(async ({data, elements, navigations}) => {
+    assert.equal(elements.get('#checkout').disabled, true);
+    assert.match(elements.get('#content').html, /Checkout needs assistance/);
+    assert.doesNotMatch(elements.get('#content').html, /Resume previous checkout|Retry to resume/);
+    assert.match(elements.get('#message').textContent, /Contact the store/);
+    assert.deepEqual(navigations, []);
+    assert.deepEqual([...data], repaired);
+    assert.equal(bodies.length, 1);
+  }, async (storage, data) => {
+    const key = 'cartray.browser-attempt.v1:' + encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+    const adapter = await (await freshAdapter())(presentation);
+    const write = storage.setItem;
+    let blocked = true;
+    storage.setItem = (name, value) => {
+      if (blocked && name === key && JSON.parse(value).recovery) {
+        if (mode === 'throw') throw new Error('storage unavailable');
+        return;
+      }
+      write(name, value);
+    };
+    globalThis.fetch = async (url, request) => {
+      if (String(url).endsWith('/catalogue')) return {ok: true, json: async () => catalogue};
+      bodies.push(JSON.parse(request.body));
+      return {ok: false, status: 409, json: async () => ({...customerHelp})};
+    };
+    const submit = () => adapter.checkout({email: 'buyer@example.test'});
+    await assert.rejects(submit(), assertCustomerHelp);
+    const original = storage.getItem(key), attempt = JSON.parse(original);
+    assert.equal(attempt.recovery, undefined);
+    assert.equal(attempt.payload.checkout_request_id, bodies[0].checkout_request_id);
+    assert.equal(adapter.checkoutRecovery.requiresStoreHelp, true);
+    const legacy = storage.getItem('cartray.checkout-attempt.v1');
+    const cart = storage.getItem('cartray.cart.v1');
+    // Explicit same-client calls exercise repair, not a click on the disabled UI.
+    await assert.rejects(submit(), error => {
+      assert.equal(error.storageRecoveryRequired, true);
+      return assertCustomerHelp(error);
+    });
+    assert.equal(storage.getItem(key), original);
+    blocked = false;
+    await assert.rejects(submit(), assertCustomerHelp);
+    assert.deepEqual(JSON.parse(storage.getItem(key)), {...attempt, recovery: customerHelp});
+    assert.equal(storage.getItem('cartray.checkout-attempt.v1'), legacy);
+    assert.equal(storage.getItem('cartray.cart.v1'), cart);
+    repaired = [...data];
+  });
+});
+
+test('GEL receipt-only Customer assistance makes no saved claim with null storage', async () => {
+  setup();
+  Object.defineProperty(window, 'localStorage', {value: null, configurable: true});
+  window.CARTRAY_STOREFRONT.checkoutEmailRequired = true;
+  const adapter = await (await freshAdapter())(presentation);
+  adapter.add('ACORN-KIT');
+  const bodies = [];
+  globalThis.fetch = async (_url, request) => {
+    bodies.push(JSON.parse(request.body));
+    return {ok: false, status: 409, json: async () => ({...customerHelp})};
+  };
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(adapter.checkout({receiptOnly: true, email: 'buyer@example.test'}), assertCustomerHelp);
+    assert.equal(adapter.checkoutRecovery.requiresStoreHelp, true);
+    assert.doesNotMatch(adapter.checkoutRecovery.message, /saved/i);
+    assert.equal(adapter.attemptPending, true);
+  }
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].browser_challenge, undefined);
 });
 
 test('GEL empty-cart saved Customer error retains assistance without a Resume action',async()=>{
