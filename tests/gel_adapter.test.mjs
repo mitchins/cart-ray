@@ -286,6 +286,104 @@ test('actual GEL boot missing email leaves both attempt records absent',async()=
   });
 });
 
+test('actual GEL boot directs non-retryable Customer recovery to the store without navigation or a new attempt',async()=>{
+  await withGelBoot(async({storage,elements,navigations,submit})=>{
+    let posts=0;
+    globalThis.fetch=async()=>{
+      posts++;
+      return {ok:false,status:409,json:async()=>({code:'checkout_outcome_unresolved',attempt_state:'prepared',
+        preserve_attempt:true,retryable:false})};
+    };
+    await submit('buyer@example.test');
+    const message=elements.get('#message').textContent;
+    assert.match(message,/Contact the store/);
+    assert.doesNotMatch(message,/resume|try again|payment (?:has )?failed|new checkout/i);
+    assert.equal(elements.get('#checkout').disabled,true);
+    assert.doesNotMatch(elements.get('#content').html,/Resume previous checkout|Retry to resume/);
+    const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+    const saved=JSON.parse(storage.getItem(key));
+    assert.equal(saved.recovery.code,'checkout_outcome_unresolved');
+    assert.equal(saved.recovery.retryable,false);
+    assert.ok(saved.payload.checkout_request_id);
+    assert.deepEqual(navigations,[]);
+    assert.equal(posts,1);
+  });
+});
+
+test('GEL empty-cart saved Customer error retains assistance without a Resume action',async()=>{
+  let posts=0;
+  globalThis.fetch=undefined;
+  await withGelBoot(async({elements,navigations,storage})=>{
+    assert.equal(elements.get('#checkout').disabled,true);
+    assert.match(elements.get('#content').html,/Checkout needs assistance/);
+    assert.doesNotMatch(elements.get('#content').html,/Resume|Retry|continue payment/);
+    assert.match(elements.get('#message').textContent,/Contact the store/);
+    assert.ok(storage.getItem('cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl)));
+    assert.deepEqual(navigations,[]);assert.equal(posts,1);
+  },async storage=>{
+    globalThis.fetch=async(url,request)=>{
+      if(!request?.method)return {ok:true,json:async()=>catalogue};
+      posts++;
+      return {ok:false,status:409,json:async()=>({code:'checkout_outcome_unresolved',attempt_state:'prepared',
+        preserve_attempt:true,retryable:false})};
+    };
+    const adapter=await (await freshAdapter())(presentation);
+    await assert.rejects(adapter.checkout({email:'buyer@example.test'}));
+    storage.removeItem('cartray.cart.v1');
+  });
+});
+
+for(const failedWrite of [false,true])test(`a stale GEL client cannot override Customer assistance${failedWrite?' after failed storage':''}`,async()=>{
+  const {storage}=setup();window.CARTRAY_STOREFRONT.checkoutEmailRequired=true;
+  const bodies=[];
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl),write=storage.setItem;
+  let fail=failedWrite;
+  storage.setItem=(name,value)=>{
+    if(fail&&name===key&&JSON.parse(value).recovery)throw Error('response guidance write failed');
+    write(name,value);
+  };
+  const first=await (await freshAdapter())(presentation);first.add('ACORN-KIT');
+  globalThis.fetch=async(_url,request)=>{bodies.push(request.body);throw Error('response lost');};
+  await assert.rejects(first.checkout({email:'buyer@example.test'}));
+  fail=false;
+  globalThis.fetch=async(_url,request)=>{
+    if(!request?.method)return {ok:true,json:async()=>catalogue};
+    bodies.push(request.body);
+    return {ok:false,status:409,json:async()=>({code:'checkout_outcome_unresolved',attempt_state:'prepared',
+      preserve_attempt:true,retryable:false})};
+  };
+  const second=await (await freshAdapter())(presentation);
+  await assert.rejects(second.checkout({email:'buyer@example.test'}));
+  const bytes=storage.getItem(key);
+  await assert.rejects(first.checkout({email:'buyer@example.test'}),error=>{
+    assert.match(error.message,/Contact the store/);
+    assert.equal(error.code,'checkout_outcome_unresolved');
+    assert.equal(error.retryable,false);assert.equal(error.preserve_attempt,true);
+    return true;
+  });
+  assert.equal(bodies.length,2);assert.equal(bodies[0],bodies[1]);
+  assert.equal(storage.getItem(key),bytes);
+  assert.equal(first.checkoutRecovery.requiresStoreHelp,true);assert.equal(first.count(),1);
+});
+
+test('cancelled GEL return retains Customer assistance instead of suggesting Resume',async()=>{
+  const {storage}=setup('?checkout=cancelled');let posts=0;
+  const first=await (await freshAdapter())(presentation);first.add('ACORN-KIT');
+  globalThis.fetch=async(_url,request)=>{
+    if(!request?.method)return {ok:true,json:async()=>catalogue};
+    posts++;
+    return {ok:false,status:409,json:async()=>({code:'checkout_outcome_unresolved',attempt_state:'prepared',
+      preserve_attempt:true,retryable:false})};
+  };
+  await assert.rejects(first.checkout());
+  const key='cartray.browser-attempt.v1:'+encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+  const bytes=storage.getItem(key),second=await (await freshAdapter())(presentation);
+  const returned=await second.returnState();
+  assert.equal(returned.state,'cancelled');assert.match(returned.message,/Contact the store/);
+  assert.doesNotMatch(returned.message,/resume|try again|payment (?:has )?failed|new checkout/i);
+  assert.equal(storage.getItem(key),bytes);assert.equal(posts,1);
+});
+
 test('actual GEL boot shows storage recovery when legacy refusal retirement silently fails',async()=>{
   await withGelBoot(async({storage,elements,navigations,submit})=>{
     const remove=storage.removeItem;storage.removeItem=key=>{if(key!=='cartray.checkout-attempt.v1')remove(key);};

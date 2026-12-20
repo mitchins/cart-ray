@@ -4,7 +4,7 @@ import {
   createCheckoutAndStorePending, processCheckoutReturn, pollCheckoutDetails,
   confirmedCheckoutView, expiredCheckoutView, unconfirmedCheckoutView, cancelledCheckoutView,
   loadBrowserAttempt, reconcileBrowserAttempt, checkoutRecoveryPath, browserStorage,
-  checkoutRecoveryMessage,
+  checkoutRecoveryMessage, checkoutNeedsStoreHelp,
 } from './core-storefront.js';
 
 export async function createAdapter(config) {
@@ -114,7 +114,7 @@ export async function createAdapter(config) {
     checkoutLocked:params.get('checkout')==='complete',
     attemptPending:Boolean(attempt)||attemptReadUnknown,
     get cartRecoveryPending(){return cartRecoveryPending;},
-    get checkoutRecovery(){return attempt?.recovery?{message:checkoutRecoveryMessage(attempt.recovery),retryAt:attempt.recovery.retryAt}:null;},
+    get checkoutRecovery(){return attempt?.recovery?{message:checkoutRecoveryMessage(attempt.recovery),retryAt:attempt.recovery.retryAt,requiresStoreHelp:checkoutNeedsStoreHelp(attempt.recovery)}:null;},
     getCart(){return products.filter(p=>cart.has(p.product_key)).map(p=>({...p,quantity:cart.get(p.product_key)}));},
     count(){return this.getCart().reduce((n,p)=>n+p.quantity,0);},
     subtotal(){return this.getCart().reduce((n,p)=>n+p.quantity*p.amount_minor,0);},
@@ -241,7 +241,9 @@ export async function createAdapter(config) {
           this.checkoutLocked=false;
           if(!attempt && !attemptReadUnknown)history.replaceState(null,'',location.pathname);
           return {state:'cancelled',...cancelledCheckoutView(),
-            ...((attempt||attemptReadUnknown)?{message:'A previous checkout may still be open. Return to your cart to resume the same request.'}:{})};
+            ...((attempt||attemptReadUnknown)?{message:checkoutNeedsStoreHelp(attempt?.recovery)
+              ?checkoutRecoveryMessage(attempt.recovery)
+              :'A previous checkout may still be open. Return to your cart to resume the same request.'}:{})};
         }
         sessionId=recovered.sessionId;
         if(recovered.state==='confirmed')history.replaceState(null,'',checkoutRecoveryPath(location.pathname,recovered));

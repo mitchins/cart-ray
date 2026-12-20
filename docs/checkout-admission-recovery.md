@@ -56,8 +56,20 @@ not establish a known Session or a failed payment. A Customer 429 remains a
 bounded identical retry; network timeout and known-Session recovery retain their
 existing distinct behavior.
 
-The nonretryable response is client guidance, not a new persisted hold state.
-An explicit repeat can still issue the identical Customer request within the
+Customer-facing guidance for this `prepared` nonretryable unresolved outcome must say the
+original checkout is saved and to contact the store. It must not invite another
+checkout/resume, claim payment failed or clear the saved attempt. This is a
+presentation rule, not new provider-creation authority or a relaxation of the
+legacy-session activation gate above.
+Native and GEL checkout controls show disabled assistance rather than a Resume
+call to action for this state, including restored/empty-cart views.
+The shared client rechecks this state under its browser lock before submission,
+so an older tab cannot override another tab's saved assistance response.
+Browser-only lost-response uncertainty retains same-request recovery guidance;
+it is not itself positive evidence of a provider-declared Customer error.
+
+The nonretryable response is client guidance, not a new persisted server hold state.
+An explicit operator/API repeat can still issue the identical Customer request within the
 original window; it cannot change the key or reset preparation time. Do not
 describe this as a server-enforced ban on every repeated Customer POST.
 

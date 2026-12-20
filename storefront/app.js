@@ -133,7 +133,8 @@ function readBrowserAttempt(configuration, storage) {
       const localRecovery = savedRecovery(attempt.recovery);
       const durableRecovery = savedRecovery(saved.recovery, attempt);
       if (attempt.recovery !== undefined || saved.recovery !== undefined) {
-        attempt.recovery = (localRecovery.retryAt ?? 0) > Date.now() && (localRecovery.retryAt ?? 0) > (durableRecovery.retryAt ?? 0)
+        if (checkoutNeedsStoreHelp(durableRecovery)) attempt.recovery = durableRecovery;
+        else attempt.recovery = (localRecovery.retryAt ?? 0) > Date.now() && (localRecovery.retryAt ?? 0) > (durableRecovery.retryAt ?? 0)
           ? localRecovery : (durableRecovery.retryAt ?? 0) > Date.now() ? durableRecovery
             : uncertainStorageAttempts.has(attempt) ? localRecovery : durableRecovery;
       }
@@ -438,7 +439,15 @@ function checkoutErrorRecovery(body) {
     ...(seconds ? { retry_after_seconds: seconds, retryAt: Date.now() + seconds * 1000 } : {}) };
 }
 
+export function checkoutNeedsStoreHelp(recovery) {
+  return recovery?.code === 'checkout_outcome_unresolved'
+    && recovery.attempt_state === 'prepared' && recovery.retryable === false;
+}
+
 export function checkoutRecoveryMessage(recovery) {
+  if (checkoutNeedsStoreHelp(recovery)) {
+    return "Your checkout outcome is not yet known. Your original checkout is saved. Contact the store for help.";
+  }
   const messages = {
     email_admission: "This email address cannot be used for checkout. Check the address and try again.",
     checkout_busy: "Your checkout is being prepared.",
@@ -464,6 +473,13 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
   return withAttemptLock(key, async () => {
     let { attempt, durable } = readBrowserAttempt(configuration, storage);
     const uncertainAttempt = legacyAttempt || attempt?.phase === 'submitted' || Boolean(attempt?.checkout);
+    // Another tab may have received assistance guidance after this tab rendered.
+    if (!attempt?.checkout && checkoutNeedsStoreHelp(attempt?.recovery)) {
+      const error = new Error(checkoutRecoveryMessage(attempt.recovery));
+      error.recovery = attempt.recovery;
+      Object.assign(error, attempt.recovery);
+      throw error;
+    }
     if (attempt) repairUncertainStorage(configuration, storage, attempt);
     if (expectedRequestId === null && attempt) {
       const error = new Error("A previous checkout is available. Select Resume checkout to continue that request.");
@@ -952,8 +968,9 @@ async function boot() {
       line.textContent = `${product.title} × ${quantity}`;
       cartElement.append(line);
     }
-    checkoutButton.disabled = checkoutLocked || attemptReadUnknown || recovery?.retryAt > Date.now() || !configuration.checkoutEnabled || (!attemptPending && cart.size === 0);
-    checkoutButton.textContent = attemptReadUnknown ? "Check previous checkout" : attemptPending ? "Resume checkout" : checkoutLabel;
+    const needsHelp = checkoutNeedsStoreHelp(recovery);
+    checkoutButton.disabled = needsHelp || checkoutLocked || attemptReadUnknown || recovery?.retryAt > Date.now() || !configuration.checkoutEnabled || (!attemptPending && cart.size === 0);
+    checkoutButton.textContent = needsHelp ? "Checkout needs assistance" : attemptReadUnknown ? "Check previous checkout" : attemptPending ? "Resume checkout" : checkoutLabel;
     for (const add of addButtons) add.disabled = checkoutLocked || attemptPending;
     if (reviewInvitationOptIn) reviewInvitationOptIn.disabled = checkoutLocked || attemptPending;
   }
