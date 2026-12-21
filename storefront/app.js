@@ -66,7 +66,12 @@ function saveAssistanceGuidance(storage, key, attempt, storedAttempt) {
 
 export async function repairCheckoutAssistance(configuration, storage, expectedRequestId) {
   return withAttemptLock(attemptKey(configuration), () => {
-    const { attempt, storedAttempt } = readBrowserAttempt(configuration, storage);
+    let snapshot;
+    try { snapshot = readBrowserAttempt(configuration, storage); } catch (error) {
+      if (error.storageRecoveryRequired) error.message = 'Checkout status could not be verified. Contact the store for help.';
+      throw error;
+    }
+    const { attempt, storedAttempt } = snapshot;
     if (typeof expectedRequestId !== 'string' || attempt?.payload.checkout_request_id !== expectedRequestId ||
         attempt.checkout || !checkoutNeedsStoreHelp(attempt.recovery)) {
       throw new Error('Checkout state changed. Reload to check its status before continuing.');

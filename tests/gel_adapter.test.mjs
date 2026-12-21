@@ -384,7 +384,12 @@ for (const mode of ['throw', 'silent']) test(`GEL repairs ${mode} Customer assis
   });
 });
 
-test('GEL Save checkout status survives a failed read and restores assistance on fresh boot', async () => {
+for (const failure of ['getItem', 'localStorage getter']) {
+  test(`GEL Save checkout status survives a failed ${failure} and restores assistance on fresh boot`,
+    () => verifyGelStatusRepair(failure));
+}
+
+async function verifyGelStatusRepair(failure) {
   const bodies = [];
   let repaired;
   const transport = async (url, request) => {
@@ -407,7 +412,7 @@ test('GEL Save checkout status survives a failed read and restores assistance on
       write(name, value);
     };
     storage.getItem = name => {
-      if (unreadable && name === key) throw Error('attempt read failed');
+      if (failure === 'getItem' && unreadable && name === key) throw Error('attempt read failed');
       return read(name);
     };
     globalThis.fetch = transport;
@@ -419,10 +424,6 @@ test('GEL Save checkout status survives a failed read and restores assistance on
     assert.equal(elements.get('#checkout').disabled, true);
     const frozen = [...data], attempt = JSON.parse(read(key));
     assert.deepEqual(bodies, [{...attempt.payload, email}]);
-    assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
-      assert.equal(error.storageRecoveryRequired, true);
-      return assertCustomerHelp(error);
-    });
     async function saveStatus() {
       const button = elements.get('#save-checkout-status');
       assert.equal(button?.textContent, 'Save checkout status');
@@ -434,17 +435,38 @@ test('GEL Save checkout status survives a failed read and restores assistance on
       assert.equal(elements.get('#checkout').disabled, true);
       assert.doesNotMatch(elements.get('#content').html, /Resume previous checkout|Retry to resume/);
     }
-    await saveStatus();
+    if (failure === 'localStorage getter') {
+      const original = Object.getOwnPropertyDescriptor(window, 'localStorage');
+      let denied = 0;
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true, get() { denied++; throw Error('property access denied'); }
+      });
+      try {
+        await saveStatus();
+        assert.ok(denied > 0);
+        assert.equal(elements.get('#message').textContent, 'Checkout status could not be verified. Contact the store for help.');
+      } finally {
+        Object.defineProperty(window, 'localStorage', original);
+      }
+    } else {
+      assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
+        assert.equal(error.storageRecoveryRequired, true);
+        return assertCustomerHelp(error);
+      });
+      await saveStatus();
+    }
     assert.match(elements.get('#message').textContent, /Contact the store/);
     assert.doesNotMatch(elements.get('#message').textContent, /saved|resume/i);
     assert.deepEqual(writes, []);
     assert.deepEqual([...data], frozen);
     storage.getItem = read;
-    storage.setItem = () => {}; // A silent write failure must not report a verified save.
-    await saveStatus();
-    assert.match(elements.get('#message').textContent, /Contact the store/);
-    assert.doesNotMatch(elements.get('#message').textContent, /saved|resume/i);
-    assert.deepEqual([...data], frozen);
+    if (failure === 'getItem') {
+      storage.setItem = () => {}; // A silent write failure must not report a verified save.
+      await saveStatus();
+      assert.match(elements.get('#message').textContent, /Contact the store/);
+      assert.doesNotMatch(elements.get('#message').textContent, /saved|resume/i);
+      assert.deepEqual([...data], frozen);
+    }
     storage.setItem = write;
     await saveStatus();
     assert.equal(elements.get('#message').textContent, 'Checkout status saved. Contact the store for help.');
@@ -468,7 +490,7 @@ test('GEL Save checkout status survives a failed read and restores assistance on
     for (const [name, bytes] of repaired) storage.setItem(name, bytes);
     globalThis.fetch = transport;
   });
-});
+}
 
 test('GEL rejected status repair drops stale assistance when another tab records a Session', async () => {
   await withGelBoot(async ({storage, data, elements, navigations, submit}) => {

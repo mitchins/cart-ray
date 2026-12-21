@@ -94,8 +94,33 @@ def main():
                   and len(posts) == 1 and record["payload"] == posts[0])
             page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-save-failed.png"), full_page=True)
 
+            page.evaluate("""()=>{
+              window.__checkoutGuidanceFault.localStorageDescriptor=
+                Object.getOwnPropertyDescriptor(window,'localStorage');
+              Object.defineProperty(window,'localStorage',{configurable:true,
+                get(){throw new Error('Fixture localStorage property denied');}});
+            }""")
+            save.click()
+            page.wait_for_function("""()=>document.querySelector('#message').textContent
+              .includes('Checkout status could not be verified')&&
+              !document.querySelector('#save-checkout-status').disabled""")
+            denied_message = page.locator("#message").inner_text()
+            check(engine + " denied storage getter retains contact guidance",
+                  "Contact the store" in denied_message
+                  and "resume" not in denied_message.lower() and "saved" not in denied_message.lower())
+            check(engine + " denied storage getter keeps local save and frozen checkout",
+                  save.is_visible() and save.is_enabled() and page.locator("#checkout").is_disabled()
+                  and "Resume" not in page.locator("#content").inner_text() and len(posts) == 1)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-getter-denied.png"),
+                            full_page=True)
+
             # Restore storage only. The rendered button, not a direct client call, performs repair.
-            page.evaluate("Object.assign(window.__checkoutGuidanceFault,{writes:false,reads:false})")
+            page.evaluate("""()=>{
+              const fault=window.__checkoutGuidanceFault;
+              if(fault.localStorageDescriptor)Object.defineProperty(window,'localStorage',fault.localStorageDescriptor);
+              else delete window.localStorage;
+              Object.assign(fault,{writes:false,reads:false});
+            }""")
             key = page.evaluate("window.__checkoutGuidanceFault.key")
             check(engine + " fault did not replace submitted storage",
                   page.evaluate("key=>localStorage.getItem(key)", key) == submitted)

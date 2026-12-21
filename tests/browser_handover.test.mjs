@@ -171,7 +171,12 @@ async function clickSaveStatus(elements, {expectHelp = true} = {}) {
   if (!expectHelp) assert.equal(elements.get('#checkout').textContent, 'Resume checkout');
 }
 
-test('native Save checkout status survives a failed read and restores assistance on fresh boot', async () => {
+for (const failure of ['getItem', 'localStorage getter']) {
+  test(`native Save checkout status survives a failed ${failure} and restores assistance on fresh boot`,
+    () => verifyNativeStatusRepair(failure));
+}
+
+async function verifyNativeStatusRepair(failure) {
   const storage = storageFixture(), read = storage.getItem, write = storage.setItem;
   const bodies = [], writes = [];
   let unreadable = false;
@@ -184,7 +189,7 @@ test('native Save checkout status survives a failed read and restores assistance
     write(key, value);
   };
   storage.getItem = key => {
-    if (unreadable && key === attemptKey) throw Error('attempt read failed');
+    if (failure === 'getItem' && unreadable && key === attemptKey) throw Error('attempt read failed');
     return read(key);
   };
   const fetchImpl = async (_url, req) => {
@@ -200,11 +205,26 @@ test('native Save checkout status survives a failed read and restores assistance
     assert.equal(add.disabled, true);
     const frozen = read(attemptKey), submitted = JSON.parse(frozen);
     assert.deepEqual(submitted.payload, bodies[0]);
-    assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
-      assertCustomerHelp(error);
-      return error.storageRecoveryRequired === true;
-    });
-    await clickSaveStatus(elements);
+    if (failure === 'localStorage getter') {
+      const original = Object.getOwnPropertyDescriptor(window, 'localStorage');
+      let denied = 0;
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true, get() { denied++; throw Error('property access denied'); }
+      });
+      try {
+        await clickSaveStatus(elements);
+        assert.ok(denied > 0);
+        assert.equal(elements.get('#status').textContent, 'Checkout status could not be verified. Contact the store for help.');
+      } finally {
+        Object.defineProperty(window, 'localStorage', original);
+      }
+    } else {
+      assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
+        assertCustomerHelp(error);
+        return error.storageRecoveryRequired === true;
+      });
+      await clickSaveStatus(elements);
+    }
     assert.match(elements.get('#status').textContent, /Contact the store/);
     assert.doesNotMatch(elements.get('#status').textContent, /saved|resume/i);
     assert.deepEqual(writes, []);
@@ -229,7 +249,7 @@ test('native Save checkout status survives a failed read and restores assistance
   });
   assert.deepEqual([...restored.data], [...storage.data]);
   assert.equal(bodies.length, 1);
-});
+}
 
 for (const change of ['replacement', 'known Session', 'missing']) {
   test(`native Save checkout status cannot overwrite a ${change} attempt`, async () => {
@@ -262,8 +282,9 @@ for (const change of ['replacement', 'known Session', 'missing']) {
       if (change === 'known Session') {
         assert.match(message, /state changed.*reload/i);
         assert.equal(elements.get('#save-checkout-status').hidden, true);
-      } else if (change === 'replacement') assert.match(message, /another checkout.*reload/i);
-      else assert.match(message, /Contact the store/);
+      } else if (change === 'replacement') {
+        assert.equal(message, 'Checkout status could not be verified. Contact the store for help.');
+      } else assert.match(message, /Contact the store/);
     });
   });
 }
