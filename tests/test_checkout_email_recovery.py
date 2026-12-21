@@ -161,6 +161,78 @@ def test_customer_server_error_requires_reconciliation_with_original_preparation
     assert not transport.posts('/v1/checkout/sessions')
 
 
+def test_lost_customer_then_server_error_preserves_identity_on_denied_email(
+        backend, fixture_catalogue, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from test_worker import STORE_ENV, FramedTestClient
+
+    from cartray.worker import create_app
+
+    service, request, transport = setup(backend, fixture_catalogue, lose_customer=True)
+    request = replace(request, checkout_request_id='checkout_' + 'c' * 32)
+
+    async def factory(_env):
+        return service
+
+    client = FramedTestClient(create_app(factory), env=STORE_ENV)
+    payload = {'checkout_request_id': request.checkout_request_id,
+               'manifest_version': request.manifest_version,
+               'items': [{'product_key': item.product_key, 'quantity': item.quantity} for item in request.items]}
+
+    def submit(address):
+        status, _headers, body = client.request('POST', '/checkout',
+            json_data={**payload, 'email': address}, headers={'cf-connecting-ip': '192.0.2.1'})
+        return status, json.loads(body)
+
+    status, body = submit(request.email)
+    assert status == 503
+    assert body['code'] == 'checkout_retryable_pre_submission'
+    conn = backend[1]
+    original_order = tuple(conn.execute('SELECT * FROM orders').fetchone())
+    original_preparation = tuple(conn.execute('SELECT * FROM checkout_customer_preparations').fetchone())
+    order_id = conn.execute('SELECT order_id FROM orders').fetchone()[0]
+
+    # Scripted transport outcomes qualify classification, not provider replay behavior.
+    transport.customer_status = 500
+    status, body = submit(request.email)
+    assert status == 409
+    assert body == {'code': 'checkout_outcome_unresolved', 'attempt_state': 'prepared',
+                    'preserve_attempt': True, 'retryable': False}
+    assert len(transport.posts('/v1/customers')) == 2
+    assert not transport.posts('/v1/checkout/sessions')
+    assert conn.execute('SELECT count(*) FROM checkout_creation_attempts').fetchone()[0] == 0
+
+    before = list(transport.calls)
+    lookup = AsyncMock(wraps=service.store.find_order_by_request)
+    with monkeypatch.context() as patch:
+        patch.setattr(service.store, 'find_order_by_request', lookup)
+        status, body = submit('outside@outside.invalid')
+    assert status == 409
+    assert body['code'] == 'idempotency_conflict', 'existing admission is not a fresh email_admission refusal'
+    assert body['preserve_attempt'] is True
+    assert body['retryable'] is False
+    lookup.assert_not_called()
+    assert transport.calls == before
+    assert tuple(conn.execute('SELECT * FROM orders').fetchone()) == original_order
+    assert tuple(conn.execute('SELECT * FROM checkout_customer_preparations').fetchone()) == original_preparation
+    assert conn.execute('SELECT count(*) FROM orders').fetchone()[0] == 1
+    assert conn.execute('SELECT count(*) FROM checkout_sessions').fetchone()[0] == 1
+
+    transport.customer_status = 200
+    status, body = submit(request.email)
+    assert status == 201
+    assert body['session_id'] == 'cs_test_email'
+    customer_posts = transport.posts('/v1/customers')
+    assert len(customer_posts) == 3
+    assert all(call[2]['Idempotency-Key'] == customer_posts[0][2]['Idempotency-Key'] for call in customer_posts)
+    assert all(call[3] == {'email': request.email} for call in customer_posts)
+    assert len(transport.posts('/v1/checkout/sessions')) == 1
+    assert conn.execute('SELECT order_id FROM checkout_creation_attempts').fetchone()[0] == order_id
+    assert tuple(conn.execute('SELECT * FROM orders').fetchone()) == original_order
+    assert tuple(conn.execute('SELECT * FROM checkout_customer_preparations').fetchone()) == original_preparation
+
+
 def test_customer_rate_limit_retains_bounded_identical_retry(backend, fixture_catalogue):
     service, request, transport = setup(backend, fixture_catalogue, customer_status=429)
     with pytest.raises(CheckoutRecoveryRequired, match='checkout_retryable_pre_submission') as caught:
