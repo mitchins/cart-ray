@@ -492,7 +492,11 @@ async function verifyGelStatusRepair(failure) {
   });
 }
 
-test('GEL rejected status repair drops stale assistance when another tab records a Session', async () => {
+for (const change of ['replacement', 'known Session']) {
+  test(`GEL Save checkout status cannot overwrite a ${change} attempt`, () => verifyRejectedGelRepair(change));
+}
+
+async function verifyRejectedGelRepair(change) {
   await withGelBoot(async ({storage, data, elements, navigations, submit}) => {
     const key = 'cartray.browser-attempt.v1:' + encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
     const write = storage.setItem, remove = storage.removeItem;
@@ -513,7 +517,8 @@ test('GEL rejected status repair drops stale assistance when another tab records
 
     const record = JSON.parse(storage.getItem(key));
     assert.equal(record.payload.checkout_request_id, JSON.parse(requests[0].request.body).checkout_request_id);
-    record.checkout = {sessionId: 'cs_test_other_tab', url: 'https://checkout.stripe.test/other-tab'};
+    if (change === 'replacement') record.payload.checkout_request_id = 'checkout_' + 'b'.repeat(32);
+    else record.checkout = {sessionId: 'cs_test_other_tab', url: 'https://checkout.stripe.test/other-tab'};
     write(key, JSON.stringify(record));
     const before = [...data];
     storage.setItem = (name, value) => { mutations.push(name); write(name, value); };
@@ -524,13 +529,19 @@ test('GEL rejected status repair drops stale assistance when another tab records
     assert.deepEqual([...data], before);
     assert.equal(requests.length, 1);
     assert.deepEqual(navigations, []);
+    if (change === 'replacement') {
+      assert.match(elements.get('#message').textContent, /another checkout.*reload before retrying/i);
+      assert.equal(elements.get('#checkout').disabled, true);
+      assert.doesNotMatch(elements.get('#content').html, /Resume previous checkout|Retry to resume/);
+      return;
+    }
     assert.match(elements.get('#message').textContent, /state changed.*reload/i);
     assert.equal(elements.has('#save-checkout-status'), false);
     assert.doesNotMatch(elements.get('#content').html, /Checkout needs assistance/);
     assert.match(elements.get('#content').html, /id="checkout"(?![^>]*disabled)[^>]*>Resume previous checkout/);
     assert.ok(!elements.get('#checkout').disabled);
   });
-});
+}
 
 test('GEL receipt-only boot does not offer to save a nonexistent record', async t => {
   await withGelBoot(async ({storage, elements, submit, navigations}) => {
@@ -678,6 +689,87 @@ test('cancelled GEL return uses presentation-only assistance when the attempt ca
   assert.deepEqual([...data], frozen);
   assert.equal(posts, 1);
 });
+
+for (const failure of ['corrupt JSON', 'getItem error']) {
+  test(`GEL legacy ${failure} keeps saved assistance presentation-only on cart and cancelled return`, async () => {
+    let checkUnchanged;
+    await withGelBoot(async ({elements, navigations}) => {
+      assert.match(elements.get('#message').textContent, /Contact the store/);
+      assert.match(elements.get('#content').html, /Checkout needs assistance/);
+      assert.doesNotMatch(elements.get('#content').html, /resume|retry/i);
+      assert.equal(elements.get('#checkout').disabled, true);
+      assert.equal(elements.has('#save-checkout-status'), false);
+      checkUnchanged();
+
+      location.search = '?checkout=cancelled';
+      const adapter = await (await freshAdapter())(presentation);
+      const returned = await adapter.returnState();
+      assert.equal(returned.state, 'cancelled');
+      assert.match(returned.message, /Contact the store/);
+      assert.doesNotMatch(returned.message, /resume|retry|saved/i);
+      assert.equal(adapter.checkoutRecovery.requiresStoreHelp, true);
+      assert.equal(adapter.checkoutRecovery.guidanceSaveRequired, false);
+      assert.equal(adapter.attemptPending, true);
+      assert.equal(adapter.cartRecoveryPending, true);
+      assert.equal(adapter.state.permission, false, 'do not adopt the browser record permission');
+      assert.equal(adapter.add('ACORN-KIT'), false);
+      assert.equal(adapter.quantity('ACORN-KIT', 2), false);
+      assert.deepEqual(navigations, []);
+      checkUnchanged();
+    }, async (storage, data) => {
+      checkUnchanged = blockLegacyRead(storage, data, failure, true);
+    });
+  });
+
+  test(`GEL legacy ${failure} without assistance stays unknown and rejects receipt-only fallback`, async () => {
+    const {storage, data} = setup();
+    storage.setItem('cartray.cart.v1', JSON.stringify({catalogueVersion: catalogue.version, revision: 1, items: [['ACORN-KIT', 1]]}));
+    const checkUnchanged = blockLegacyRead(storage, data, failure, false);
+    const adapter = await (await freshAdapter())(presentation);
+    assert.equal(adapter.attemptPending, true);
+    assert.equal(adapter.cartRecoveryPending, true);
+    assert.equal(adapter.checkoutRecovery, null);
+    assert.equal(adapter.add('ACORN-KIT'), false);
+    await assert.rejects(adapter.checkout({receiptOnly: true}), failure === 'corrupt JSON' ? SyntaxError : /legacy read failed/);
+    assert.equal(adapter.checkoutRecovery, null);
+    assert.equal(adapter.cartRecoveryPending, true);
+    checkUnchanged();
+  });
+}
+
+function blockLegacyRead(storage, data, failure, withHelp) {
+  const browserKey = 'cartray.browser-attempt.v1:' + encodeURIComponent(window.CARTRAY_STOREFRONT.apiBaseUrl);
+  const legacyKey = 'cartray.checkout-attempt.v1';
+  const record = browserRecord();
+  delete record.checkout;
+  if (withHelp) record.recovery = customerHelp;
+  storage.setItem(browserKey, JSON.stringify(record));
+  storage.setItem(legacyKey, failure === 'corrupt JSON' ? '{' : 'null');
+  const frozen = [...data], read = storage.getItem, operations = [];
+  let legacyReads = 0;
+  storage.getItem = name => {
+    if (name === legacyKey) {
+      legacyReads++;
+      if (failure === 'getItem error') throw Error('legacy read failed');
+    }
+    return read(name);
+  };
+  storage.setItem = name => operations.push(['set', name]);
+  storage.removeItem = name => operations.push(['remove', name]);
+  globalThis.fetch = async (url, request) => {
+    if (String(url).endsWith('/catalogue') && (request?.method ?? 'GET') === 'GET') {
+      return {ok: true, json: async () => catalogue};
+    }
+    operations.push(['fetch', url]);
+    throw Error('unexpected checkout operation');
+  };
+  return () => {
+    assert.ok(legacyReads > 0);
+    legacyReads = 0;
+    assert.deepEqual(operations, []);
+    assert.deepEqual([...data], frozen);
+  };
+}
 
 test('actual GEL boot shows storage recovery when legacy refusal retirement silently fails',async()=>{
   await withGelBoot(async({storage,elements,navigations,submit})=>{

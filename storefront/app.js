@@ -68,7 +68,7 @@ export async function repairCheckoutAssistance(configuration, storage, expectedR
   return withAttemptLock(attemptKey(configuration), () => {
     let snapshot;
     try { snapshot = readBrowserAttempt(configuration, storage); } catch (error) {
-      if (error.storageRecoveryRequired) error.message = 'Checkout status could not be verified. Contact the store for help.';
+      if (error.storageReadUnavailable) error.message = 'Checkout status could not be verified. Contact the store for help.';
       throw error;
     }
     const { attempt, storedAttempt } = snapshot;
@@ -138,6 +138,7 @@ function readBrowserAttempt(configuration, storage) {
   try { raw = storage?.getItem(key); } catch {
     const error = new Error("Browser checkout state could not be read. Retry when storage is available.");
     error.storageRecoveryRequired = true;
+    error.storageReadUnavailable = true;
     const cached = attemptsFor(storage).get(key);
     if (!cached?.checkout && checkoutNeedsStoreHelp(cached?.recovery)) {
       error.recovery = savedRecovery(cached.recovery);

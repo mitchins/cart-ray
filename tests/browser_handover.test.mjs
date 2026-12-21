@@ -283,7 +283,7 @@ for (const change of ['replacement', 'known Session', 'missing']) {
         assert.match(message, /state changed.*reload/i);
         assert.equal(elements.get('#save-checkout-status').hidden, true);
       } else if (change === 'replacement') {
-        assert.equal(message, 'Checkout status could not be verified. Contact the store for help.');
+        assert.match(message, /another checkout.*reload before retrying/i);
       } else assert.match(message, /Contact the store/);
     });
   });

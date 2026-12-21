@@ -144,8 +144,36 @@ def main():
                   and page.get_by_role("button", name="Save checkout status", exact=True).count() == 0)
             check(engine + " reload preserves repaired bytes and single POST",
                   page.evaluate("key=>localStorage.getItem(key)", key) == repaired and len(posts) == 1)
-            check(engine + " assistance UI has no script errors", not errors)
             page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-reloaded.png"), full_page=True)
+
+            malformed_legacy = '{malformed-legacy-attempt'
+            page.evaluate("value=>localStorage.setItem('cartray.checkout-attempt.v1',value)", malformed_legacy)
+            page.reload()
+            page.wait_for_selector("#checkout")
+            page.wait_for_function("document.querySelector('#message').textContent.includes('Contact the store')")
+            check(engine + " malformed legacy key retains frozen assistance on cart reload",
+                  page.locator("#checkout").is_disabled()
+                  and "Checkout needs assistance" in page.locator("#checkout").inner_text()
+                  and "resume" not in page.locator("#content").inner_text().lower()
+                  and len(posts) == 1)
+            check(engine + " malformed legacy reload does not replace either record",
+                  page.evaluate("key=>localStorage.getItem(key)", key) == repaired
+                  and page.evaluate("localStorage.getItem('cartray.checkout-attempt.v1')") == malformed_legacy)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-legacy-malformed.png"),
+                            full_page=True)
+
+            page.goto(args.origin + "/purchase-return/?checkout=cancelled")
+            page.wait_for_selector('[data-cr-state="cancelled"]')
+            check(engine + " malformed legacy cancelled return retains contact guidance without Resume",
+                  "Contact the store" in page.locator(".cr-checkout-message").inner_text()
+                  and "resume" not in page.locator("#content").inner_text().lower()
+                  and len(posts) == 1)
+            check(engine + " cancelled return preserves both attempt records",
+                  page.evaluate("key=>localStorage.getItem(key)", key) == repaired
+                  and page.evaluate("localStorage.getItem('cartray.checkout-attempt.v1')") == malformed_legacy)
+            check(engine + " assistance UI has no script errors", not errors)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-legacy-cancelled.png"),
+                            full_page=True)
         finally:
             context.close()
 

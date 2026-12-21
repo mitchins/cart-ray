@@ -30,7 +30,17 @@ export async function createAdapter(config) {
   function restoreAttempt(){
     // Finish both reads before changing either record. A failed read is not absence.
     const browserAttempt=loadBrowserAttempt(source,storage);
-    const legacy=JSON.parse(storage?.getItem(attemptKey)||'null');
+    let legacy;
+    try{legacy=JSON.parse(storage?.getItem(attemptKey)||'null');}catch(error){
+      if(checkoutNeedsStoreHelp(browserAttempt?.recovery)){
+        const failure=new Error(checkoutRecoveryMessage(browserAttempt.recovery));
+        failure.recovery=browserAttempt.recovery;
+        failure.attemptRequestId=browserAttempt.payload.checkout_request_id;
+        failure.storageRecoveryRequired=true;
+        throw failure;
+      }
+      throw error;
+    }
     if(browserAttempt?.payload){
       return {requestId:browserAttempt.payload.checkout_request_id,catalogueVersion:browserAttempt.catalogueVersion,
         revision:browserAttempt.revision,items:browserAttempt.items,
