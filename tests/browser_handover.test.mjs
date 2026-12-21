@@ -915,6 +915,90 @@ async function withNativeStorefront(storage, fetchImpl, inspect, search='',confi
   }
 }
 
+test('stale prepared native tab cannot retire a submitted checkout after compound storage failures',async()=>{
+  const storage=storageFixture(), write=storage.setItem, bodies=[];
+  let fault='',outcome='';
+  storage.setItem=(key,value)=>{
+    if(key===attemptKey){
+      const record=JSON.parse(value);
+      if((fault==='pre'&&record.phase==='submitted')||(fault==='unsaved'&&record.recovery))throw Error('fixture write failure');
+    }
+    write(key,value);
+  };
+  const transport=async(_url,request)=>{
+    assert.equal(request?.method,'POST');bodies.push(JSON.parse(request.body));
+    if(outcome==='lost')throw Error('fixture lost response');
+    if(outcome==='help')return {ok:false,status:409,json:async()=>({...customerHelp})};
+    assert.equal(outcome,'denied');return {ok:false,status:400,json:async()=>({code:'email_admission'})};
+  };
+  const tab=inspect=>withNativeStorefront(storage,transport,inspect,'',{checkoutEmailRequired:true});
+  const click=async(ui,writeFault='',reply='')=>{
+    fault=writeFault;outcome=reply;
+    assert.equal(ui.checkout.disabled,false);
+    ui.root.children.find(node=>node.tag==='label').children[0].value=
+      reply==='denied'?'outside@outside.invalid':'buyer@example.test';
+    try{await ui.checkout.listeners.get('click')();}finally{fault='';outcome='';}
+  };
+  await tab(async stale=>{
+    stale.add.listeners.get('click')();await click(stale,'pre');
+    const prepared=JSON.parse(storage.getItem(attemptKey));
+    assert.equal(prepared.phase,'prepared');assert.equal(bodies.length,0);
+    const cart=storage.getItem('cartray.cart.v1'),id=prepared.payload.checkout_request_id;
+    await tab(async resume=>{
+      await click(resume,'unsaved','lost');
+      assert.equal(JSON.parse(storage.getItem(attemptKey)).phase,'submitted');
+      await tab(async help=>{
+        await click(help,'unsaved','help');
+        const save=help.elements.get('#save-checkout-status');
+        assert.ok(save&&!save.hidden&&!save.disabled);
+        await click(stale,'','denied');
+        const retained=JSON.parse(storage.getItem(attemptKey));
+        assert.ok(retained,'a stale prepared tab must not retire the submitted request');
+        assert.equal(retained.payload.checkout_request_id,id);
+        assert.equal(retained.phase,'submitted');
+        assert.equal(retained.recovery.preserve_attempt,true);
+        assert.equal(retained.recovery.code,'email_admission');
+        assert.equal(stale.add.disabled,true);
+        assert.match(stale.elements.get('#status').textContent,/saved checkout request is retained/);
+        // Saving help can patch the same submitted ID; there is no vacant slot for B.
+        await save.listeners.get('click')();
+        const helped=storage.getItem(attemptKey);
+        assert.equal(JSON.parse(helped).payload.checkout_request_id,id);
+        assert.equal(JSON.parse(helped).phase,'submitted');
+        assert.deepEqual(JSON.parse(helped).recovery,customerHelp);
+        assert.equal(help.checkout.disabled,true);
+        assert.ok(save.hidden);
+        await tab(async next=>{
+          assert.equal(next.checkout.disabled,true);assert.equal(next.add.disabled,true);
+          assert.match(next.elements.get('#status').textContent,/Contact the store/);
+        });
+        await click(resume);
+        assert.equal(storage.getItem(attemptKey),helped);
+        assert.equal(storage.getItem('cartray.cart.v1'),cart);
+        assert.equal(resume.checkout.disabled,true);
+        assert.equal(help.checkout.disabled,true);
+        assert.deepEqual(bodies.map(body=>body.checkout_request_id),[id,id,id]);
+        for(const ui of [stale,resume,help])assert.deepEqual(ui.navigations,[]);
+      });
+    });
+  });
+});
+
+for(const expectedRequestId of [null,'checkout_other'])test(`identity check precedes uncertain repair for ${expectedRequestId}`,async()=>{
+  const storage=storageFixture(),write=storage.setItem;
+  storage.setItem=(key,value)=>{
+    if(key===attemptKey&&JSON.parse(value).recovery)throw Error('fixture recovery write failure');
+    write(key,value);
+  };
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{fetchImpl:async()=>{throw Error('lost response');}})),
+    error=>error.storageRecoveryRequired===true);
+  storage.setItem=write;
+  const before=[...storage.data];
+  await assert.rejects(createCheckoutAndStorePending(options(storage,{expectedRequestId,
+    fetchImpl:async()=>assert.fail('identity mismatch must not submit')})),error=>error.receiptRecoveryRequired===true);
+  assert.deepEqual([...storage.data],before,'a stale displayed identity must not repair or replace stored checkout state');
+});
+
 test('native boot displays original-email correction without replacing the frozen request',async()=>{
   const storage=storageFixture();let posts=0;
   await withNativeStorefront(storage,async()=>{posts++;throw Error('response lost');},async({root,add,checkout,elements,navigations})=>{

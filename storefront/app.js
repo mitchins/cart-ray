@@ -169,6 +169,8 @@ function readBrowserAttempt(configuration, storage) {
           (saved.checkout.proof && attempt.checkout.proof && saved.checkout.proof !== attempt.checkout.proof))) throw storageRecoveryError();
       if (saved.checkout) attempt.checkout = { ...attempt.checkout, ...saved.checkout,
         ...(attempt.checkout?.proof ? { proof: attempt.checkout.proof } : {}) };
+      // A same-ID submission observed in another tab cannot become fresh again.
+      if (saved.phase === 'submitted') attempt.phase = 'submitted';
       const localRecovery = savedRecovery(attempt.recovery);
       const durableRecovery = savedRecovery(saved.recovery, attempt);
       if (attempt.recovery !== undefined || saved.recovery !== undefined) {
@@ -534,7 +536,6 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       Object.assign(error, attempt.recovery);
       throw error;
     }
-    if (attempt) repairUncertainStorage(configuration, storage, attempt);
     if (expectedRequestId === null && attempt) {
       const error = new Error("A previous checkout is available. Select Resume checkout to continue that request.");
       error.receiptRecoveryRequired = true;
@@ -545,6 +546,7 @@ export async function createCheckoutAndStorePending({ configuration, catalogueVe
       error.receiptRecoveryRequired = true;
       throw error;
     }
+    if (attempt) repairUncertainStorage(configuration, storage, attempt);
     if (legacyAttempt && attempt) {
       const expectedPayload = checkoutPayload(catalogueVersion, submittedCart, requestId, reviewInvitationOptIn,
         reviewInvitationWordingVersion ?? configuration.reviewInvitationWordingVersion);
