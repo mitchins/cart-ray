@@ -35,6 +35,151 @@ def main():
         checks.append({"name": name, "passed": bool(result)})
         assert result, name
 
+    def check_receipt_only_email_retry(browser, engine):
+        context = browser.new_context(viewport={"width": 390, "height": 844}, reduced_motion="reduce")
+        try:
+            context.add_init_script("Object.defineProperty(window,'localStorage',{value:null,configurable:true})")
+
+            def checkout_config(route):
+                response = route.fetch()
+                route.fulfill(response=response, body=response.text() +
+                    "\nObject.assign(window.CARTRAY_STOREFRONT,"
+                    "{checkoutEnabled:true,checkoutEmailRequired:true});")
+
+            def observe_adapter(route):
+                response = route.fetch()
+                source = response.text()
+                declaration = "export async function createAdapter(config)"
+                check(engine + " receipt fixture observes the real adapter", source.count(declaration) == 1)
+                # Seed the synthetic cart before real boot renders it. Only observe subsequent UI calls.
+                source = source.replace(declaration, "async function observedAdapter(config)", 1)
+                source += """
+export async function createAdapter(config){
+  const adapter=await observedAdapter(config);
+  adapter.add(adapter.products[0].product_key);
+  const probe=window.__receiptProbe={calls:[],failures:[]};
+  probe.state=()=>({cart:adapter.getCart(),pending:adapter.attemptPending,
+    recovery:adapter.cartRecoveryPending,locked:adapter.checkoutLocked});
+  const checkout=adapter.checkout.bind(adapter);
+  adapter.checkout=async(options)=>{
+    probe.calls.push({...options});
+    try{return await checkout(options);}
+    catch(error){probe.failures.push({id:error.attemptRequestId,receiptOnly:error.receiptOnlyAvailable,
+      code:error.checkoutCode,storageRecovery:error.storageRecoveryRequired});throw error;}
+  };
+  return adapter;
+}
+"""
+                route.fulfill(response=response, body=source)
+
+            context.route("**/storefront-config.js", checkout_config)
+            context.route("**/cartray-adapter.mjs", observe_adapter)
+            posts = []
+            submitted_probes = []
+
+            def checkout_response(route):
+                check(engine + " receipt fixture uses checkout POST", route.request.method == "POST")
+                posts.append(route.request.post_data_json)
+                submitted_probes.append(page.evaluate("({calls:window.__receiptProbe.calls,"
+                    "failures:window.__receiptProbe.failures,state:window.__receiptProbe.state()})"))
+                if len(posts) == 1:
+                    route.fulfill(status=400, json={"code": "email_admission"})
+                else:
+                    route.fulfill(status=201, json={"session_id": "cs_test_receipt_retry",
+                        "checkout_url": args.origin + "/fixture-checkout-complete/"})
+
+            context.route("**/checkout", checkout_response)
+            context.route("**/fixture-checkout-complete/", lambda route: route.fulfill(
+                status=200, content_type="text/html", body="<h1>Fixture checkout handoff</h1>"))
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(args.origin + "/cart/")
+            page.wait_for_selector(".cart-line")
+            initial = page.evaluate("window.__receiptProbe.state()")
+            check(engine + " receipt fixture seeds exactly one real cart item",
+                  len(initial["cart"]) == 1 and initial["cart"][0]["quantity"] == 1)
+            expected_items = [{"product_key": initial["cart"][0]["product_key"], "quantity": 1}]
+            check(engine + " receipt fixture has literal-null storage", page.evaluate("localStorage===null"))
+            email = page.locator('input[name="email"]')
+            email.fill("denied@example.test")
+            dialogs = []
+
+            def check_email_not_persisted(stage):
+                surfaces = page.evaluate("({url:decodeURIComponent(location.href),"
+                    "storage:JSON.stringify(Object.entries(sessionStorage))})")
+                check(engine + " receipt email is not persisted " + stage,
+                      all(email not in value for email in ("denied@example.test", "allowed@example.test")
+                          for value in surfaces.values()))
+
+            def confirm_receipt(dialog):
+                check(engine + " receipt confirmation precedes each POST", len(posts) == len(dialogs) - 1)
+                check(engine + " receipt confirmation is explicit",
+                      dialog.type == "confirm" and "receipt-only checkout" in dialog.message)
+                dialog.accept()
+
+            # Declining consent must leave the cart intact and send nothing.
+            def decline_receipt(dialog):
+                dialogs.append(dialog.message)
+                check(engine + " declined receipt choice precedes any POST", not posts)
+                dialog.dismiss()
+
+            page.once("dialog", decline_receipt)
+            page.locator("#checkout").click()
+            page.wait_for_function("window.__receiptProbe.failures.length===1&&!document.querySelector('#checkout').disabled")
+            check(engine + " declined receipt choice retains cart without submission",
+                  not posts and page.evaluate("window.__receiptProbe.state().cart") == initial["cart"])
+
+            def accept_receipt(dialog):
+                # The first dialog was declined; accepted dialogs correspond to POSTs one and two.
+                confirm_receipt(dialog)
+                dialogs.append(dialog.message)
+
+            page.on("dialog", accept_receipt)
+            page.locator("#checkout").click()
+            page.wait_for_function("document.querySelector('#message').textContent.includes('This email address')")
+            probe = page.evaluate("({calls:window.__receiptProbe.calls,failures:window.__receiptProbe.failures,"
+                                  "state:window.__receiptProbe.state()})")
+            check(engine + " receipt choice forwards the originating request ID",
+                  probe["calls"][2]["receiptOnly"] is True
+                  and probe["failures"][1]["receiptOnly"] is True
+                  and probe["calls"][2]["expectedAttemptId"] == probe["failures"][1]["id"]
+                  == posts[0]["checkout_request_id"])
+            check(engine + " typed receipt email rejection retains editable cart",
+                  len(posts) == 1
+                  and probe["state"] == {**initial, "pending": False, "recovery": False, "locked": False}
+                  and email.is_enabled() and page.locator("#checkout").is_enabled()
+                  and page.locator('[data-remove]').first.is_enabled())
+            message = page.locator("#message").inner_text()
+            check(engine + " receipt rejection has accurate guidance",
+                  "Check the address and try again" in message
+                  and not any(word in message.lower() for word in ("restore", "resume", "confirmed", "saved", "paid"))
+                  and probe["failures"][-1]["code"] == "email_admission"
+                  and not probe["failures"][-1].get("storageRecovery"))
+            check_email_not_persisted("after refusal")
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-receipt-email-rejected.png"), full_page=True)
+            email.fill("allowed@example.test")
+            # Cross an event-loop boundary after editing: neither refusal nor editing may auto-submit.
+            page.evaluate("()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))")
+            check(engine + " corrected receipt email awaits explicit checkout", len(posts) == 1)
+            with page.expect_navigation(url=args.origin + "/fixture-checkout-complete/"):
+                page.locator("#checkout").click()
+            retried = submitted_probes[1]
+            check(engine + " corrected receipt choice forwards its own prepared request ID",
+                  retried["calls"][-1]["receiptOnly"] is True
+                  and retried["failures"][-1]["receiptOnly"] is True
+                  and retried["calls"][-1]["expectedAttemptId"] == retried["failures"][-1]["id"]
+                  == posts[1]["checkout_request_id"] != posts[0]["checkout_request_id"])
+            check(engine + " corrected receipt retry preserves cart payload",
+                  len(posts) == 2 and posts[0]["items"] == posts[1]["items"] == expected_items
+                  and posts[0]["email"] == "denied@example.test" and posts[1]["email"] == "allowed@example.test"
+                  and all("browser_challenge" not in body for body in posts))
+            check_email_not_persisted("after handoff")
+            check(engine + " receipt retry required all three explicit choices", len(dialogs) == 3)
+            check(engine + " receipt retry has no script errors", not errors)
+        finally:
+            context.close()
+
     def check_assistance_repair(browser, engine):
         context = browser.new_context(viewport={"width": 390, "height": 844}, reduced_motion="reduce")
         try:
@@ -639,6 +784,7 @@ def main():
                     print(json.dumps({"script_errors": errors}), flush=True)
                 check(engine + " no script errors", not errors)
                 context.close()
+                check_receipt_only_email_retry(browser, engine)
                 check_assistance_repair(browser, engine)
                 completed_engines.append(engine)
             except Exception as error:
