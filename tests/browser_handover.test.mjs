@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCheckoutAndStorePending, exchangeBrowserHandover, loadBrowserAttempt,
-  persistCart, processCheckoutReturn, reconcileBrowserAttempt, finishBrowserAttempt } from '../storefront/app.js';
+  persistCart, processCheckoutReturn, reconcileBrowserAttempt, finishBrowserAttempt,
+  checkoutRecoveryMessage } from '../storefront/app.js';
 
 const configuration = { checkoutEnabled: true, apiBaseUrl: 'https://native.test/cartray' };
 const catalogue = { version: 'test-v1', products: [{product_key:'A', max_quantity:5}] };
@@ -21,6 +22,363 @@ function options(storage, overrides={}) {
     reviewInvitationWordingVersion:'review-invitation-v4', ...overrides};
 }
 function response(value=result) { return {ok:true,status:201, json:async()=>value}; }
+
+test('non-retryable prepared guidance preserves the attempt and directs the buyer to the store', async () => {
+    const storage = storageFixture(); let posts = 0;
+    await assert.rejects(createCheckoutAndStorePending(options(storage, { fetchImpl: async () => {
+      posts++;
+      return { ok: false, status: 409, json: async () => ({ code: 'checkout_outcome_unresolved',
+        attempt_state: 'prepared', preserve_attempt: true, retryable: false }) };
+    } })), error => {
+      assert.equal(error.recovery.retryable, false);
+      assert.match(error.message, /Contact the store/);
+      assert.doesNotMatch(error.message, /resume|try again|payment (?:has )?failed|new checkout/i);
+      return true;
+    });
+    const bytes = storage.getItem(attemptKey);
+    const saved = loadBrowserAttempt(configuration, storage);
+    assert.equal(saved.payload.checkout_request_id, 'checkout_native');
+    assert.equal(saved.recovery.attempt_state, 'prepared');
+    assert.equal(saved.recovery.retryable, false);
+    const message = checkoutRecoveryMessage(saved.recovery);
+    assert.doesNotMatch(message, /saved/i);
+    assert.match(message, /Contact the store/);
+    assert.doesNotMatch(message, /resume|try again|payment (?:has )?failed|new checkout/i);
+    assert.equal(storage.getItem(attemptKey), bytes);
+    assert.equal(posts, 1, 'rendering or reloading guidance must not POST another checkout');
+});
+
+const customerHelp = {
+  code: 'checkout_outcome_unresolved', attempt_state: 'prepared', preserve_attempt: true, retryable: false,
+};
+
+function assertCustomerHelp(error) {
+  assert.deepEqual(error.recovery, customerHelp);
+  assert.equal(error.code, customerHelp.code);
+  assert.equal(error.attempt_state, customerHelp.attempt_state);
+  assert.match(error.message, /Contact the store/);
+  assert.doesNotMatch(error.message, /saved|resume|try again|new checkout/i);
+  assert.equal(error.preserve_attempt, true);
+  assert.equal(error.retryable, false);
+}
+
+for (const mode of ['throw', 'silent']) for (const repeatFailure of [false, true]) {
+  test(`native repairs only Customer assistance after ${mode} write failure (repeat: ${repeatFailure})`, async () => {
+    const storage = storageFixture(), write = storage.setItem, bodies = [];
+    const config = {...configuration, checkoutEmailRequired: true};
+    let blocked = true, guidanceWrites = 0;
+    storage.setItem = (key, value) => {
+      if (key === attemptKey && JSON.parse(value).recovery) {
+        guidanceWrites++;
+        if (blocked) {
+          if (mode === 'throw') throw new Error('storage unavailable');
+          return;
+        }
+      }
+      write(key, value);
+    };
+    const fetchImpl = async (_url, request) => {
+      bodies.push(JSON.parse(request.body));
+      return {ok: false, status: 409, json: async () => ({...customerHelp})};
+    };
+    const opts = options(storage, {configuration: config, email: 'buyer@example.test', fetchImpl});
+    const expectHelp = () => assert.rejects(createCheckoutAndStorePending(opts), error => {
+      assertCustomerHelp(error);
+      assert.equal(error.storageRecoveryRequired, blocked ? true : undefined);
+      return true;
+    });
+    await expectHelp();
+    const submitted = JSON.parse(storage.getItem(attemptKey));
+    assert.equal(submitted.phase, 'submitted');
+    assert.equal(submitted.recovery, undefined);
+    assert.equal(submitted.payload.checkout_request_id, opts.requestId);
+    assert.deepEqual(bodies, [{...submitted.payload, email: opts.email}]);
+    // A durable-only field distinguishes a guidance patch from rewriting the in-memory attempt.
+    const durable = {...submitted, marker: 'retain-on-repair'};
+    write(attemptKey, JSON.stringify(durable));
+    if (repeatFailure) {
+      await expectHelp();
+      assert.equal(storage.getItem(attemptKey), JSON.stringify(durable));
+    }
+    blocked = false;
+    await expectHelp();
+    const repaired = storage.getItem(attemptKey);
+    assert.deepEqual(JSON.parse(repaired), {...durable, recovery: customerHelp});
+    await expectHelp();
+    assert.equal(guidanceWrites, repeatFailure ? 3 : 2, 'durable guidance is not rewritten');
+    await withNativeStorefront(storage, fetchImpl, async ({checkout, elements, navigations}) => {
+      assert.equal(checkout.disabled, true);
+      assert.equal(checkout.textContent, 'Checkout needs assistance');
+      assert.match(elements.get('#status').textContent, /Contact the store/);
+      assert.deepEqual(navigations, []);
+    }, '', config);
+    assert.equal(storage.getItem(attemptKey), repaired);
+    assert.equal(bodies.length, 1);
+  });
+}
+
+for (const scenario of ['clock rollback', 'newer tab']) {
+  test(`unsaved Customer assistance outranks active cooldown after ${scenario}`, async t => {
+    t.mock.timers.enable({apis: ['Date'], now: 1000});
+    const storage = storageFixture(), write = storage.setItem, bodies = [];
+    const cooldown = {code: 'checkout_retryable_pre_submission', attempt_state: 'prepared',
+      preserve_attempt: true, retryable: true, retry_after_seconds: 2};
+    const request = (client, recovery) => client(options(storage, {fetchImpl: async (_url, req) => {
+      bodies.push(req.body);
+      return {ok: false, status: recovery.retryable ? 503 : 409, json: async () => ({...recovery})};
+    }}));
+    if (scenario === 'clock rollback') {
+      await assert.rejects(request(createCheckoutAndStorePending, cooldown), {code: cooldown.code});
+      t.mock.timers.setTime(3100);
+    }
+    storage.setItem = (key, value) => {
+      if (key === attemptKey && JSON.parse(value).recovery?.code === customerHelp.code) throw Error('blocked');
+      write(key, value);
+    };
+    await assert.rejects(request(createCheckoutAndStorePending, customerHelp), error => {
+      assertCustomerHelp(error);
+      return error.storageRecoveryRequired === true;
+    });
+    storage.setItem = write;
+    if (scenario === 'clock rollback') t.mock.timers.setTime(1500);
+    else {
+      const other = await import('../storefront/app.js?newer-cooldown-tab');
+      await assert.rejects(request(other.createCheckoutAndStorePending, cooldown), {code: cooldown.code});
+    }
+    const durable = JSON.parse(storage.getItem(attemptKey));
+    assert.ok(durable.recovery.retryAt > Date.now());
+    assert.deepEqual(loadBrowserAttempt(configuration, storage).recovery, customerHelp);
+    assert.deepEqual(JSON.parse(storage.getItem(attemptKey)), durable, 'a read alone never repairs');
+    await assert.rejects(request(createCheckoutAndStorePending, cooldown), error => {
+      assertCustomerHelp(error);
+      return error.storageRecoveryRequired === undefined;
+    });
+    assert.deepEqual(JSON.parse(storage.getItem(attemptKey)), {...durable, recovery: customerHelp});
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0], bodies[1]);
+  });
+}
+
+async function clickSaveStatus(elements, {expectHelp = true} = {}) {
+  const button = elements.get('#save-checkout-status');
+  assert.equal(button?.textContent, 'Save checkout status');
+  assert.ok(!button.hidden && !button.disabled);
+  const saving = button.listeners.get('click')();
+  assert.equal(button.disabled, true, 'cannot start a second repair while saving');
+  assert.equal(elements.get('#checkout').disabled, true);
+  await saving;
+  assert.equal(elements.get('#checkout').disabled, expectHelp);
+  if (!expectHelp) assert.equal(elements.get('#checkout').textContent, 'Resume checkout');
+}
+
+for (const failure of ['getItem', 'localStorage getter']) {
+  test(`native Save checkout status survives a failed ${failure} and restores assistance on fresh boot`,
+    () => verifyNativeStatusRepair(failure));
+}
+
+async function verifyNativeStatusRepair(failure) {
+  const storage = storageFixture(), read = storage.getItem, write = storage.setItem;
+  const bodies = [], writes = [];
+  let unreadable = false;
+  storage.setItem = (key, value) => {
+    if (unreadable) writes.push(key);
+    else if (key === attemptKey && JSON.parse(value).recovery) {
+      unreadable = true;
+      throw Error('guidance write failed');
+    }
+    write(key, value);
+  };
+  storage.getItem = key => {
+    if (failure === 'getItem' && unreadable && key === attemptKey) throw Error('attempt read failed');
+    return read(key);
+  };
+  const fetchImpl = async (_url, req) => {
+    bodies.push(JSON.parse(req.body));
+    return {ok: false, status: 409, json: async () => ({...customerHelp})};
+  };
+  await withNativeStorefront(storage, fetchImpl, async ({client, add, checkout, elements, navigations}) => {
+    add.listeners.get('click')();
+    await checkout.listeners.get('click')();
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.equal(checkout.textContent, 'Checkout needs assistance');
+    assert.equal(checkout.disabled, true);
+    assert.equal(add.disabled, true);
+    const frozen = read(attemptKey), submitted = JSON.parse(frozen);
+    assert.deepEqual(submitted.payload, bodies[0]);
+    if (failure === 'localStorage getter') {
+      const original = Object.getOwnPropertyDescriptor(window, 'localStorage');
+      let denied = 0;
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true, get() { denied++; throw Error('property access denied'); }
+      });
+      try {
+        await clickSaveStatus(elements);
+        assert.ok(denied > 0);
+        assert.equal(elements.get('#status').textContent, 'Checkout status could not be verified. Contact the store for help.');
+      } finally {
+        Object.defineProperty(window, 'localStorage', original);
+      }
+    } else {
+      assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
+        assertCustomerHelp(error);
+        return error.storageRecoveryRequired === true;
+      });
+      await clickSaveStatus(elements);
+    }
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.doesNotMatch(elements.get('#status').textContent, /saved|resume/i);
+    assert.deepEqual(writes, []);
+    assert.equal(read(attemptKey), frozen);
+    unreadable = false;
+    storage.setItem = write;
+    await clickSaveStatus(elements);
+    assert.equal(elements.get('#status').textContent, 'Checkout status saved. Contact the store for help.');
+    assert.ok(elements.get('#save-checkout-status')?.hidden ?? true);
+    assert.deepEqual(JSON.parse(read(attemptKey)), {...submitted, recovery: customerHelp});
+    assert.equal(bodies.length, 1);
+    assert.deepEqual(navigations, []);
+  });
+  const restored = storageFixture();
+  for (const [name, bytes] of storage.data) restored.setItem(name, bytes);
+  await withNativeStorefront(restored, fetchImpl, async ({checkout, elements, navigations}) => {
+    assert.equal(checkout.disabled, true);
+    assert.equal(checkout.textContent, 'Checkout needs assistance');
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.ok(elements.get('#save-checkout-status')?.hidden ?? true);
+    assert.deepEqual(navigations, []);
+  });
+  assert.deepEqual([...restored.data], [...storage.data]);
+  assert.equal(bodies.length, 1);
+}
+
+for (const change of ['replacement', 'known Session', 'missing']) {
+  test(`native Save checkout status cannot overwrite a ${change} attempt`, async () => {
+    const storage = storageFixture(), write = storage.setItem;
+    storage.setItem = (key, value) => {
+      if (key === attemptKey && JSON.parse(value).recovery) return;
+      write(key, value);
+    };
+    let requests = 0;
+    await withNativeStorefront(storage, async () => {
+      requests++;
+      return {ok: false, status: 409, json: async () => ({...customerHelp})};
+    }, async ({client, add, checkout, elements, navigations}) => {
+      add.listeners.get('click')();
+      await checkout.listeners.get('click')();
+      const record = JSON.parse(storage.getItem(attemptKey));
+      const originalId = record.payload.checkout_request_id;
+      if (change === 'replacement') record.payload.checkout_request_id = 'checkout_' + 'b'.repeat(32);
+      if (change === 'known Session') record.checkout = {sessionId: result.session_id, url: result.checkout_url};
+      if (change === 'missing') storage.removeItem(attemptKey);
+      else write(attemptKey, JSON.stringify(record));
+      const before = [...storage.data], mutations = [];
+      storage.setItem = (key, value) => { mutations.push(key); write(key, value); };
+      await clickSaveStatus(elements, {expectHelp: change !== 'known Session'});
+      assert.deepEqual(mutations, []);
+      assert.deepEqual([...storage.data], before);
+      assert.deepEqual(navigations, []);
+      assert.equal(requests, 1);
+      const message = elements.get('#status').textContent;
+      assert.doesNotMatch(message, /status saved/i);
+      if (change === 'known Session') {
+        assert.match(message, /state changed.*reload/i);
+        assert.equal(elements.get('#save-checkout-status').hidden, true);
+      } else if (change === 'replacement') {
+        assert.match(message, /another checkout is saved.*earlier checkout outcome is still unknown.*contact the store before reloading or starting another checkout/i);
+        assert.doesNotMatch(message, /resume|reload before retrying/i);
+        assert.equal(elements.get('#save-checkout-status').hidden, true);
+        assert.equal(checkout.textContent, 'Checkout needs assistance');
+        assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
+          assert.equal(error.message, message);
+          assert.equal(error.attemptRequestId, originalId);
+          assert.equal(error.assistanceSaveBlocked, true);
+          assert.deepEqual(error.recovery, customerHelp);
+          return error.storageRecoveryRequired === true;
+        });
+      } else assert.match(message, /Contact the store/);
+    });
+  });
+}
+
+test('native receipt-only assistance does not offer to save a nonexistent record', async () => {
+  const bodies = [];
+  await withNativeStorefront(null, async (_url, request) => {
+    bodies.push(JSON.parse(request.body));
+    return {ok: false, status: 409, json: async () => ({...customerHelp})};
+  }, async ({add, checkout, elements}) => {
+    window.confirm = () => true;
+    add.listeners.get('click')();
+    await checkout.listeners.get('click')();
+    assert.equal(bodies.length, 1);
+    assert.equal(bodies[0].browser_challenge, undefined);
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.ok(elements.get('#save-checkout-status')?.hidden ?? true);
+    assert.equal(checkout.disabled, true);
+  });
+});
+
+test('native receipt-only Customer assistance never claims that a volatile attempt is saved', async () => {
+  const client = await import('../storefront/app.js?receipt-only-customer-help');
+  const bodies = [];
+  const opts = options(null, {receiptOnly: true, fetchImpl: async (_url, request) => {
+    bodies.push(JSON.parse(request.body));
+    return {ok: false, status: 409, json: async () => ({...customerHelp})};
+  }});
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(client.createCheckoutAndStorePending(opts), error => {
+      assertCustomerHelp(error);
+      return true;
+    });
+  }
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0].browser_challenge, undefined);
+  assert.deepEqual(client.loadBrowserAttempt(configuration, null).payload, bodies[0]);
+});
+
+test('browser-only lost-response uncertainty keeps same-request recovery guidance', () => {
+  const message = checkoutRecoveryMessage({ code: 'checkout_outcome_unresolved', attempt_state: 'submission_unknown',
+    preserve_attempt: true, retryable: false });
+  assert.match(message, /resume the same request/);
+  assert.doesNotMatch(message, /payment (?:has )?failed|new checkout/i);
+});
+
+test('replacement after an unsaved lost response still instructs reload before retrying', async () => {
+  const storage = storageFixture(), write = storage.setItem;
+  let posts = 0, failedRecovery;
+  storage.setItem = (key, value) => {
+    if (key === attemptKey && JSON.parse(value).recovery) {
+      failedRecovery = JSON.parse(value).recovery;
+      throw Error('guidance write failed');
+    }
+    write(key, value);
+  };
+  const opts = options(storage, {fetchImpl: async () => { posts++; throw Error('lost response'); }});
+  await assert.rejects(createCheckoutAndStorePending(opts), {storageRecoveryRequired: true});
+  assert.equal(failedRecovery.attempt_state, 'submission_unknown');
+  const replacement = JSON.parse(storage.getItem(attemptKey));
+  replacement.payload.checkout_request_id = 'checkout_' + 'b'.repeat(32);
+  write(attemptKey, JSON.stringify(replacement));
+  const before = [...storage.data], mutations = [];
+  storage.setItem = key => mutations.push(key);
+  storage.removeItem = key => mutations.push(key);
+  await assert.rejects(createCheckoutAndStorePending(opts), error => {
+    assert.match(error.message, /another checkout is saved.*reload before retrying.*original checkout has not been replaced/i);
+    assert.doesNotMatch(error.message, /contact the store/i);
+    assert.equal(error.recovery, undefined);
+    assert.equal(error.attemptRequestId, undefined);
+    assert.equal(error.assistanceSaveBlocked, undefined);
+    return error.storageRecoveryRequired === true;
+  });
+  assert.deepEqual(mutations, []);
+  assert.deepEqual([...storage.data], before);
+  assert.equal(posts, 1);
+});
+
+test('retryable preparation guidance still offers only the same request after its delay', () => {
+  const message = checkoutRecoveryMessage({ code: 'checkout_retryable_pre_submission', retryable: true,
+    retryAt: Date.now() + 2000 });
+  assert.match(message, /Try the same checkout again in 2 seconds/);
+});
 
 for(const uncertain of [false,true])test(`typed email refusal has truthful ${uncertain?'preserved':'retired'} request guidance`,async()=>{
   const storage=storageFixture(),config={...configuration,checkoutEmailRequired:true};
@@ -433,6 +791,62 @@ test('native terminal response navigates to existing checkout recovery with save
   });
 });
 
+test('native Customer assistance survives reload without offering Resume or replacing the request', async () => {
+  const storage = storageFixture(); let posts = 0;
+  await withNativeStorefront(storage, async () => {
+    posts++;
+    return { ok: false, status: 409, json: async () => ({ code: 'checkout_outcome_unresolved',
+      attempt_state: 'prepared', preserve_attempt: true, retryable: false }) };
+  }, async ({ add, checkout, elements, navigations }) => {
+    await add.listeners.get('click')(); await checkout.listeners.get('click')();
+    assert.equal(checkout.disabled, true);
+    assert.equal(checkout.textContent, 'Checkout needs assistance');
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+    assert.deepEqual(navigations, []);
+  });
+  const frozen = storage.getItem(attemptKey);
+  await withNativeStorefront(storage, async () => assert.fail('reload must not submit checkout'),
+    async ({ checkout, elements }) => {
+      assert.equal(checkout.disabled, true);
+      assert.equal(checkout.textContent, 'Checkout needs assistance');
+      assert.match(elements.get('#status').textContent, /Contact the store/);
+      assert.equal(storage.getItem(attemptKey), frozen);
+    });
+  assert.equal(posts, 1);
+});
+
+for (const failedWrite of [false, true]) test(`a stale native tab cannot override Customer assistance${failedWrite ? ' after failed storage' : ''}`, async () => {
+  const storage = storageFixture(), bodies = [];
+  const write = storage.setItem; let fail = failedWrite;
+  storage.setItem = (key, value) => {
+    if (fail && key === attemptKey && JSON.parse(value).recovery) throw new Error('response guidance write failed');
+    write(key, value);
+  };
+  await withNativeStorefront(storage, async (_url, request) => {
+    bodies.push(request.body); throw new Error('response lost');
+  }, async ({ add, checkout, elements }) => {
+    await add.listeners.get('click')(); await checkout.listeners.get('click')();
+    fail = false;
+    assert.equal(checkout.textContent, 'Resume checkout');
+    const saved = loadBrowserAttempt(configuration, storage);
+    await assert.rejects(createCheckoutAndStorePending({ configuration, storage,
+      catalogueVersion: saved.catalogueVersion, cart: new Map(saved.items), revision: saved.revision,
+      requestId: saved.payload.checkout_request_id, fetchImpl: async (_url, request) => {
+        bodies.push(request.body);
+        return { ok: false, status: 409, json: async () => ({ code: 'checkout_outcome_unresolved',
+          attempt_state: 'prepared', preserve_attempt: true, retryable: false }) };
+      } }));
+    const bytes = storage.getItem(attemptKey);
+    assert.equal(checkout.disabled, false, 'stale view has not rerendered yet');
+    await checkout.listeners.get('click')();
+    assert.equal(bodies.length, 2, 'the locked reread prevents a third POST');
+    assert.equal(bodies[0], bodies[1]);
+    assert.equal(storage.getItem(attemptKey), bytes);
+    assert.equal(checkout.disabled, true);
+    assert.match(elements.get('#status').textContent, /Contact the store/);
+  });
+});
+
 function nativeReturnDocument() {
   class Element {
     constructor(tag) {
@@ -448,9 +862,11 @@ function nativeReturnDocument() {
     after(node) {
       assert.ok(this.parent,'inserted return content must be attached to the document');
       node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this)+1,0,node);
+      if(node.id)elements.set('#'+node.id,node);
     }
     before(node) {
       node.parent=this.parent;this.parent.children.splice(this.parent.children.indexOf(this),0,node);
+      if(node.id)elements.set('#'+node.id,node);
     }
     reportValidity() { return Boolean(this.value); }
     setAttribute(name,value) { this.attributes[name]=value; }
@@ -487,10 +903,10 @@ async function withNativeStorefront(storage, fetchImpl, inspect, search='',confi
       ? response({...catalogue,products:[{...catalogue.products[0],max_quantity:1,title:'Item A',currency:'AUD',amount_minor:100}]})
       : fetchImpl(url,request);
     Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_key,action)=>action()}},configurable:true});
-    await import(`../storefront/app.js?native-checkout-boot=${crypto.randomUUID()}`);
+    const client = await import(`../storefront/app.js?native-checkout-boot=${crypto.randomUUID()}`);
     await new Promise(setImmediate);
     const add=fixture.elements.get('#products').children[0].children.find(node=>node.tag==='button');
-    await inspect({...fixture,add,navigations,historyCalls,
+    await inspect({...fixture,client,add,navigations,historyCalls,
       checkout:fixture.elements.get('#checkout'),permission:fixture.elements.get('#review-invitation-opt-in')});
   } finally {
     for(const [key,descriptor] of previous){

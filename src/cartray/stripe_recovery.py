@@ -163,13 +163,7 @@ class StripeRecoveryMixin:
             raise SettlementInconsistency("invalid checkpoint PaymentIntent")
         session_id = attempt["session_id"]
         raw = await self.client.get(f"/v1/checkout/sessions/{session_id}", {})
-        if (not isinstance(raw, dict) or not isinstance(raw.get("metadata"), dict)
-                or (spec.customer_id is not None and raw.get("customer") != spec.customer_id)
-                or raw.get("id") != session_id or raw.get("livemode") is not False or raw.get("mode") != "payment"
-                or raw.get("client_reference_id") != attempt["attempt_id"]
-                or raw.get("metadata", {}).get("cartray_attempt_nonce") != attempt["binding_nonce"]
-                or raw.get("success_url") != spec.success_url or raw.get("cancel_url") != spec.cancel_url):
-            raise SettlementInconsistency("provider binding mismatch")
+        self._binding(raw, attempt, spec, message="provider binding mismatch")
         await self._existing_projection(session_id, raw["metadata"], spec)
         session = await StripeCheckoutSessionRetriever(self.client).retrieve(session_id, session_payload=raw)
         expected = sorted(spec.line_items)
@@ -289,7 +283,7 @@ class StripeRecoveryMixin:
             return CheckoutRecoveryStatus("pending", session_id)
         return CheckoutRedirect(session_id, checkout_url(latest.get("url"), self.checkout_origin))
 
-    def _binding(self, raw, attempt, spec):
+    def _binding(self, raw, attempt, spec, *, message="latest provider binding mismatch"):
         if (not isinstance(raw, dict) or raw.get("id") != attempt["session_id"]
                 or (spec.customer_id is not None and raw.get("customer") != spec.customer_id)
                 or raw.get("livemode") is not False or raw.get("mode") != "payment"
@@ -297,7 +291,7 @@ class StripeRecoveryMixin:
                 or not isinstance(raw.get("metadata"), dict)
                 or raw["metadata"].get("cartray_attempt_nonce") != attempt["binding_nonce"]
                 or raw.get("success_url") != spec.success_url or raw.get("cancel_url") != spec.cancel_url):
-            raise SettlementInconsistency("latest provider binding mismatch")
+            raise SettlementInconsistency(message)
 
     async def _existing_projection(self, session_id, metadata, spec):
         if not isinstance(metadata, dict):

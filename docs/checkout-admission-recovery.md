@@ -56,8 +56,41 @@ not establish a known Session or a failed payment. A Customer 429 remains a
 bounded identical retry; network timeout and known-Session recovery retain their
 existing distinct behavior.
 
-The nonretryable response is client guidance, not a new persisted hold state.
-An explicit repeat can still issue the identical Customer request within the
+Customer-facing guidance for this `prepared` nonretryable unresolved outcome must
+direct the buyer to contact the store without promising browser persistence:
+receipt-only checkout may have no saved browser record. It must not invite another
+checkout/resume, claim payment failed or clear the saved attempt. This is a
+presentation rule, not new provider-creation authority or a relaxation of the
+legacy-session activation gate above.
+Native and GEL checkout controls show disabled assistance rather than a Resume
+call to action for this state, including restored/empty-cart views.
+The shared client rechecks this state under its browser lock before submission,
+so an older tab cannot override another tab's saved assistance response.
+If saving assistance failed, a subsequent call under that lock repairs only the
+guidance on the same validated durable attempt. It keeps the contact-store
+message, even if storage still fails, and sends no checkout POST. Already-durable
+assistance is not rewritten. Reloading after successful repair retains assistance.
+When saving assistance fails, native and GEL carts provide a separate **Save
+checkout status** action. After restoring browser storage, use that action before
+reloading. It calls a local-only repair under the same lock, checks the original
+request identity and patches only its guidance. It cannot create or resume a
+checkout, replace a request or overwrite a known Session. Checkout remains
+disabled. Only a verified save reports that the status was saved and hides the
+action; failed saves retain the contact-store guidance and retry action.
+If a different checkout is already stored, the original assistance cannot be
+saved over it. Keep both identities unchanged, remove the futile Save action and
+direct the buyer to contact the store before reloading or starting another
+checkout. Ordinary browser-only lost-response recovery keeps its existing
+reload guidance; this exception applies only to the explicit store-help state.
+Restoring storage alone cannot persist memory-only state; reloading before the
+save succeeds can still lose that guidance. Receipt-only checkout has no promise
+of browser persistence. Cancelled-return views use the same assistance guidance
+as the cart.
+Browser-only lost-response uncertainty retains same-request recovery guidance;
+it is not itself positive evidence of a provider-declared Customer error.
+
+The nonretryable response is client guidance, not a new persisted server hold state.
+An explicit operator/API repeat can still issue the identical Customer request within the
 original window; it cannot change the key or reset preparation time. Do not
 describe this as a server-enforced ban on every repeated Customer POST.
 

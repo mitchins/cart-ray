@@ -35,6 +35,148 @@ def main():
         checks.append({"name": name, "passed": bool(result)})
         assert result, name
 
+    def check_assistance_repair(browser, engine):
+        context = browser.new_context(viewport={"width": 390, "height": 844}, reduced_motion="reduce")
+        try:
+            context.add_init_script("""(()=>{
+              const read=Storage.prototype.getItem,write=Storage.prototype.setItem;
+              const fault=window.__checkoutGuidanceFault={writes:true,reads:false,submitted:null,key:null};
+              const isAttempt=key=>String(key).startsWith('cartray.browser-attempt.v1:');
+              Storage.prototype.getItem=function(key){
+                if(fault.reads&&isAttempt(key))throw new Error('Fixture attempt read unavailable');
+                return read.call(this,key);
+              };
+              Storage.prototype.setItem=function(key,value){
+                if(fault.writes&&isAttempt(key)&&JSON.parse(value).recovery){
+                  fault.key=key;fault.submitted=read.call(this,key);fault.reads=true;
+                  throw new Error('Fixture guidance write unavailable');
+                }
+                return write.call(this,key,value);
+              };
+            })()""")
+
+            def checkout_config(route):
+                response = route.fetch()
+                route.fulfill(response=response, body=response.text() +
+                    "\nObject.assign(window.CARTRAY_STOREFRONT,"
+                    "{checkoutEnabled:true,checkoutEmailRequired:false});")
+
+            context.route("**/storefront-config.js", checkout_config)
+            posts = []
+            help_recovery = {"code": "checkout_outcome_unresolved", "attempt_state": "prepared",
+                             "preserve_attempt": True, "retryable": False}
+
+            def checkout_refused(route):
+                check(engine + " assistance fixture uses checkout POST", route.request.method == "POST")
+                posts.append(route.request.post_data_json)
+                route.fulfill(status=409, json=help_recovery)
+
+            context.route("**/checkout", checkout_refused)
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(args.origin + "/")
+            page.wait_for_selector(".product-card")
+            page.locator('[data-add]').first.click()
+            page.goto(args.origin + "/cart/")
+            page.wait_for_selector(".cart-line")
+            page.locator("#checkout").click()
+            save = page.get_by_role("button", name="Save checkout status", exact=True)
+            save.wait_for(state="visible")
+            page.wait_for_function("document.querySelector('#message').textContent.includes('Contact the store')")
+            check(engine + " failed guidance keeps checkout disabled", page.locator("#checkout").is_disabled())
+            check(engine + " failed guidance has no Resume action",
+                  "Resume" not in page.locator("#checkout").inner_text())
+            submitted = page.evaluate("window.__checkoutGuidanceFault.submitted")
+            record = json.loads(submitted)
+            check(engine + " guidance failure preserves submitted request",
+                  record["phase"] == "submitted" and "recovery" not in record
+                  and len(posts) == 1 and record["payload"] == posts[0])
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-save-failed.png"), full_page=True)
+
+            page.evaluate("""()=>{
+              window.__checkoutGuidanceFault.localStorageDescriptor=
+                Object.getOwnPropertyDescriptor(window,'localStorage');
+              Object.defineProperty(window,'localStorage',{configurable:true,
+                get(){throw new Error('Fixture localStorage property denied');}});
+            }""")
+            save.click()
+            page.wait_for_function("""()=>document.querySelector('#message').textContent
+              .includes('Checkout status could not be verified')&&
+              !document.querySelector('#save-checkout-status').disabled""")
+            denied_message = page.locator("#message").inner_text()
+            check(engine + " denied storage getter retains contact guidance",
+                  "Contact the store" in denied_message
+                  and "resume" not in denied_message.lower() and "saved" not in denied_message.lower())
+            check(engine + " denied storage getter keeps local save and frozen checkout",
+                  save.is_visible() and save.is_enabled() and page.locator("#checkout").is_disabled()
+                  and "Resume" not in page.locator("#content").inner_text() and len(posts) == 1)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-getter-denied.png"),
+                            full_page=True)
+
+            # Restore storage only. The rendered button, not a direct client call, performs repair.
+            page.evaluate("""()=>{
+              const fault=window.__checkoutGuidanceFault;
+              if(fault.localStorageDescriptor)Object.defineProperty(window,'localStorage',fault.localStorageDescriptor);
+              else delete window.localStorage;
+              Object.assign(fault,{writes:false,reads:false});
+            }""")
+            key = page.evaluate("window.__checkoutGuidanceFault.key")
+            check(engine + " fault did not replace submitted storage",
+                  page.evaluate("key=>localStorage.getItem(key)", key) == submitted)
+            save.click()
+            page.wait_for_function("document.querySelector('#message').textContent.includes('Checkout status saved')")
+            save.wait_for(state="hidden")
+            repaired = page.evaluate("key=>localStorage.getItem(key)", key)
+            check(engine + " UI repair writes guidance only",
+                  json.loads(repaired) == {**record, "recovery": help_recovery})
+            check(engine + " UI repair sends no extra POST", len(posts) == 1)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-saved.png"), full_page=True)
+
+            page.reload()
+            page.wait_for_selector("#checkout")
+            page.wait_for_function("document.querySelector('#message').textContent.includes('Contact the store')")
+            check(engine + " reload retains disabled assistance",
+                  page.locator("#checkout").is_disabled()
+                  and "Checkout needs assistance" in page.locator("#checkout").inner_text())
+            check(engine + " reload offers neither Resume nor guidance save",
+                  "Resume" not in page.locator("#content").inner_text()
+                  and page.get_by_role("button", name="Save checkout status", exact=True).count() == 0)
+            check(engine + " reload preserves repaired bytes and single POST",
+                  page.evaluate("key=>localStorage.getItem(key)", key) == repaired and len(posts) == 1)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-reloaded.png"), full_page=True)
+
+            malformed_legacy = '{malformed-legacy-attempt'
+            page.evaluate("value=>localStorage.setItem('cartray.checkout-attempt.v1',value)", malformed_legacy)
+            page.reload()
+            page.wait_for_selector("#checkout")
+            page.wait_for_function("document.querySelector('#message').textContent.includes('Contact the store')")
+            check(engine + " malformed legacy key retains frozen assistance on cart reload",
+                  page.locator("#checkout").is_disabled()
+                  and "Checkout needs assistance" in page.locator("#checkout").inner_text()
+                  and "resume" not in page.locator("#content").inner_text().lower()
+                  and len(posts) == 1)
+            check(engine + " malformed legacy reload does not replace either record",
+                  page.evaluate("key=>localStorage.getItem(key)", key) == repaired
+                  and page.evaluate("localStorage.getItem('cartray.checkout-attempt.v1')") == malformed_legacy)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-legacy-malformed.png"),
+                            full_page=True)
+
+            page.goto(args.origin + "/purchase-return/?checkout=cancelled")
+            page.wait_for_selector('[data-cr-state="cancelled"]')
+            check(engine + " malformed legacy cancelled return retains contact guidance without Resume",
+                  "Contact the store" in page.locator(".cr-checkout-message").inner_text()
+                  and "resume" not in page.locator("#content").inner_text().lower()
+                  and len(posts) == 1)
+            check(engine + " cancelled return preserves both attempt records",
+                  page.evaluate("key=>localStorage.getItem(key)", key) == repaired
+                  and page.evaluate("localStorage.getItem('cartray.checkout-attempt.v1')") == malformed_legacy)
+            check(engine + " assistance UI has no script errors", not errors)
+            page.screenshot(path=str(shots / f"connected-{prefix}{engine}-guidance-legacy-cancelled.png"),
+                            full_page=True)
+        finally:
+            context.close()
+
     with sync_playwright() as p:
         for engine in args.engines.split(","):
             print("Checking " + engine, flush=True)
@@ -497,6 +639,7 @@ def main():
                     print(json.dumps({"script_errors": errors}), flush=True)
                 check(engine + " no script errors", not errors)
                 context.close()
+                check_assistance_repair(browser, engine)
                 completed_engines.append(engine)
             except Exception as error:
                 checks.append({"name": engine + " browser execution", "passed": False, "error": str(error)})

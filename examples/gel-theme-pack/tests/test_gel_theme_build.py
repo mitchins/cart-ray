@@ -397,6 +397,14 @@ class GelTests(unittest.TestCase):
             self.assertFalse((output / "inbox").exists())
             self.assertIn("/storefront-config.js", (output / "index.html").read_text())
             self.assertIn("Price loading", (output / "products/acorn-growing-kit/index.html").read_text())
+            for name in ("checkoutRecoveryMessage", "checkoutNeedsStoreHelp", "repairCheckoutAssistance"):
+                with self.subTest(missing_assistance_export=name):
+                    (site / "app.js").write_text(core.replace(f"export function {name}() {{}}", ""))
+                    incompatible = root / ("missing-" + name)
+                    with self.assertRaisesRegex(ValueError, "presenter ABI changed: " + name):
+                        connect(site, repo, incompatible, ROOT / "gel/squirrel.json",
+                                ROOT / "content/squirrel.json", "classic")
+                    self.assertFalse(incompatible.exists())
 
 
 class CurrencyTests(unittest.TestCase):

@@ -34,6 +34,9 @@ EXPORTS = (
     "expiredCheckoutView",
     "unconfirmedCheckoutView",
     "cancelledCheckoutView",
+    "checkoutRecoveryMessage",
+    "checkoutNeedsStoreHelp",
+    "repairCheckoutAssistance",
 )
 
 
