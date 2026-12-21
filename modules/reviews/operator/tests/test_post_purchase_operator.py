@@ -210,6 +210,49 @@ def deployed(tmp_path, monkeypatch, request):
     db.close()
 
 
+def test_email_release_identity(deployed, monkeypatch):
+    from operate import commerce_build_hash
+    from test_lifecycle import build_at
+
+    install, _, _ = deployed
+    commit = "a" * 40
+
+    def build_tool(step, command, environment=None):
+        if step == "build-source":
+            output = Path(command[command.index("--output") + 1])
+            (output / "bundle").mkdir(parents=True)
+            (output / "bundle/worker.py").write_bytes(b"# fixture")
+            lock = Path(install.config["preflight_lock"]).read_bytes()
+            atomic_json(output / "receipt.json", {
+                "source_commit": commit, "catalogue_lock_sha256": digest(lock),
+                "merchant_input_sha256": commerce_build_hash(
+                    Path(install.config["merchant_inputs"]) / "commerce", lock),
+            })
+        else:
+            assert step == "build-post-purchase"
+            Path(command[-1].removeprefix("--outfile=")).write_bytes(b"export default {}")
+
+    monkeypatch.setattr(install, "run", build_tool)
+    first = build_at(install, commit)
+    manifest = install.directory / "releases" / first["release_id"] / "build.json"
+    original = manifest.read_bytes()
+    assert build_at(install, commit) == first
+
+    vault = install.vault()
+    field = "post_purchase_smtp2go_api_key"
+    vault[field] = install.credentials["smtp2go_api_key"] = "api-replacement-fixture"
+    atomic_json(install.vault_path, vault)
+    install.state["secret_fingerprints"][field] = digest(vault[field].encode())
+    second = build_at(install, commit)
+    assert second["release_id"] != first["release_id"]
+    assert build_at(install, commit) == second
+    assert manifest.read_bytes() == original
+
+    install.state["secret_fingerprints"]["signing_private"] = digest(b"mismatch")
+    with pytest.raises(ValueError, match="vault identity changed"):
+        build_at(install, commit)
+
+
 
 
 def initialise(install, db):

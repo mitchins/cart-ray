@@ -1266,8 +1266,11 @@ class Installation(PostPurchaseOperator):
         subprocess.run(["git", "diff", "--quiet", "HEAD"], cwd=ROOT, check=True)
         release_id = commit
         if 'merchant_inputs' in self.config:
-            signature = digest(json.dumps([self.config['merchant_inputs_sha256'], merchant_lock_hash,
-                                           merchant_config_hash, resource_hash]).encode())
+            inputs = [self.config['merchant_inputs_sha256'], merchant_lock_hash, merchant_config_hash, resource_hash]
+            if self.has_post_purchase:
+                inputs.append({key: self.state["secret_fingerprints"][key]
+                               for key in sorted(self.post_purchase_vault_fields)})
+            signature = digest(json.dumps(inputs).encode())
             release_id += '-' + signature
         release = self.directory / "releases" / release_id
         if (release / "build.json").exists():
