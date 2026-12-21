@@ -530,7 +530,11 @@ async function verifyRejectedGelRepair(change) {
     assert.equal(requests.length, 1);
     assert.deepEqual(navigations, []);
     if (change === 'replacement') {
-      assert.match(elements.get('#message').textContent, /another checkout.*reload before retrying/i);
+      const message = elements.get('#message').textContent;
+      assert.match(message, /another checkout is saved.*earlier checkout outcome is still unknown.*contact the store before reloading or starting another checkout/i);
+      assert.doesNotMatch(message, /resume|reload before retrying|status saved/i);
+      assert.equal(elements.has('#save-checkout-status'), false);
+      assert.match(elements.get('#content').html, /Checkout needs assistance/);
       assert.equal(elements.get('#checkout').disabled, true);
       assert.doesNotMatch(elements.get('#content').html, /Resume previous checkout|Retry to resume/);
       return;

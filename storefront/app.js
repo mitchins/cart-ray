@@ -181,7 +181,14 @@ function readBrowserAttempt(configuration, storage) {
     } else {
       if (attempt && uncertainStorageAttempts.has(attempt)) {
         const error = storageRecoveryError();
-        error.message = "Another checkout is saved in this browser. Reload before retrying; your original checkout has not been replaced.";
+        if (checkoutNeedsStoreHelp(attempt.recovery)) {
+          error.message = 'Another checkout is saved in this browser. The earlier checkout outcome is still unknown. Contact the store before reloading or starting another checkout.';
+          error.recovery = savedRecovery(attempt.recovery);
+          error.attemptRequestId = attempt.payload.checkout_request_id;
+          error.assistanceSaveBlocked = true;
+        } else {
+          error.message = "Another checkout is saved in this browser. Reload before retrying; your original checkout has not been replaced.";
+        }
         throw error;
       }
       attempt = saved;
@@ -1101,7 +1108,10 @@ async function boot() {
         const result = await repairCheckoutAssistance(configuration, browserStorage(), guidanceSaveRequestId);
         guidanceSaveRequestId = undefined;
         status.textContent = result.message;
-      } catch (error) { status.textContent = error.message; }
+      } catch (error) {
+        if (error.assistanceSaveBlocked) guidanceSaveRequestId = undefined;
+        status.textContent = error.message;
+      }
       checkoutLocked = false; renderCart();
       status.tabIndex = -1; status.focus?.();
     });
@@ -1142,7 +1152,8 @@ async function boot() {
           } catch (retryError) { checkoutError = retryError; }
         }
         checkoutLocked = false;
-        if (checkoutNeedsStoreHelp(checkoutError.recovery) && checkoutError.storageRecoveryRequired) {
+        if (checkoutError.assistanceSaveBlocked) guidanceSaveRequestId = undefined;
+        else if (checkoutNeedsStoreHelp(checkoutError.recovery) && checkoutError.storageRecoveryRequired) {
           guidanceSaveRequestId = checkoutError.attemptRequestId;
         }
         renderCart();

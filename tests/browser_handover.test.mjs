@@ -262,10 +262,11 @@ for (const change of ['replacement', 'known Session', 'missing']) {
     await withNativeStorefront(storage, async () => {
       requests++;
       return {ok: false, status: 409, json: async () => ({...customerHelp})};
-    }, async ({add, checkout, elements, navigations}) => {
+    }, async ({client, add, checkout, elements, navigations}) => {
       add.listeners.get('click')();
       await checkout.listeners.get('click')();
       const record = JSON.parse(storage.getItem(attemptKey));
+      const originalId = record.payload.checkout_request_id;
       if (change === 'replacement') record.payload.checkout_request_id = 'checkout_' + 'b'.repeat(32);
       if (change === 'known Session') record.checkout = {sessionId: result.session_id, url: result.checkout_url};
       if (change === 'missing') storage.removeItem(attemptKey);
@@ -283,7 +284,17 @@ for (const change of ['replacement', 'known Session', 'missing']) {
         assert.match(message, /state changed.*reload/i);
         assert.equal(elements.get('#save-checkout-status').hidden, true);
       } else if (change === 'replacement') {
-        assert.match(message, /another checkout.*reload before retrying/i);
+        assert.match(message, /another checkout is saved.*earlier checkout outcome is still unknown.*contact the store before reloading or starting another checkout/i);
+        assert.doesNotMatch(message, /resume|reload before retrying/i);
+        assert.equal(elements.get('#save-checkout-status').hidden, true);
+        assert.equal(checkout.textContent, 'Checkout needs assistance');
+        assert.throws(() => client.loadBrowserAttempt(configuration, storage), error => {
+          assert.equal(error.message, message);
+          assert.equal(error.attemptRequestId, originalId);
+          assert.equal(error.assistanceSaveBlocked, true);
+          assert.deepEqual(error.recovery, customerHelp);
+          return error.storageRecoveryRequired === true;
+        });
       } else assert.match(message, /Contact the store/);
     });
   });
@@ -329,6 +340,38 @@ test('browser-only lost-response uncertainty keeps same-request recovery guidanc
     preserve_attempt: true, retryable: false });
   assert.match(message, /resume the same request/);
   assert.doesNotMatch(message, /payment (?:has )?failed|new checkout/i);
+});
+
+test('replacement after an unsaved lost response still instructs reload before retrying', async () => {
+  const storage = storageFixture(), write = storage.setItem;
+  let posts = 0, failedRecovery;
+  storage.setItem = (key, value) => {
+    if (key === attemptKey && JSON.parse(value).recovery) {
+      failedRecovery = JSON.parse(value).recovery;
+      throw Error('guidance write failed');
+    }
+    write(key, value);
+  };
+  const opts = options(storage, {fetchImpl: async () => { posts++; throw Error('lost response'); }});
+  await assert.rejects(createCheckoutAndStorePending(opts), {storageRecoveryRequired: true});
+  assert.equal(failedRecovery.attempt_state, 'submission_unknown');
+  const replacement = JSON.parse(storage.getItem(attemptKey));
+  replacement.payload.checkout_request_id = 'checkout_' + 'b'.repeat(32);
+  write(attemptKey, JSON.stringify(replacement));
+  const before = [...storage.data], mutations = [];
+  storage.setItem = key => mutations.push(key);
+  storage.removeItem = key => mutations.push(key);
+  await assert.rejects(createCheckoutAndStorePending(opts), error => {
+    assert.match(error.message, /another checkout is saved.*reload before retrying.*original checkout has not been replaced/i);
+    assert.doesNotMatch(error.message, /contact the store/i);
+    assert.equal(error.recovery, undefined);
+    assert.equal(error.attemptRequestId, undefined);
+    assert.equal(error.assistanceSaveBlocked, undefined);
+    return error.storageRecoveryRequired === true;
+  });
+  assert.deepEqual(mutations, []);
+  assert.deepEqual([...storage.data], before);
+  assert.equal(posts, 1);
 });
 
 test('retryable preparation guidance still offers only the same request after its delay', () => {

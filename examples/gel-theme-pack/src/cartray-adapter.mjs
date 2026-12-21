@@ -133,6 +133,9 @@ export async function createAdapter(config) {
         const result=await repairCheckoutAssistance(source,browserStorage(),guidanceSaveRequestId);
         guidanceSaveRequestId=null;
         return result;
+      }catch(error){
+        if(error.assistanceSaveBlocked)guidanceSaveRequestId=null;
+        throw error;
       }finally{
         try{
           refreshAttemptState(this);
@@ -237,7 +240,8 @@ export async function createAdapter(config) {
         attempt=null;this.attemptPending=false;
         return result.state?checkoutRecoveryPath(location.pathname,result):result.url;
       }catch(error){
-        if(checkoutNeedsStoreHelp(error.recovery)&&error.storageRecoveryRequired)guidanceSaveRequestId=error.attemptRequestId;
+        if(error.assistanceSaveBlocked)guidanceSaveRequestId=null;
+        else if(checkoutNeedsStoreHelp(error.recovery)&&error.storageRecoveryRequired)guidanceSaveRequestId=error.attemptRequestId;
         if(error.checkoutCode==='email_admission'&&error.checkoutAttemptPreserved===false){
           if(releaseLegacyAttempt(submittedRequestId))attempt=null;
           else{

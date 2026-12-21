@@ -77,6 +77,11 @@ request identity and patches only its guidance. It cannot create or resume a
 checkout, replace a request or overwrite a known Session. Checkout remains
 disabled. Only a verified save reports that the status was saved and hides the
 action; failed saves retain the contact-store guidance and retry action.
+If a different checkout is already stored, the original assistance cannot be
+saved over it. Keep both identities unchanged, remove the futile Save action and
+direct the buyer to contact the store before reloading or starting another
+checkout. Ordinary browser-only lost-response recovery keeps its existing
+reload guidance; this exception applies only to the explicit store-help state.
 Restoring storage alone cannot persist memory-only state; reloading before the
 save succeeds can still lose that guidance. Receipt-only checkout has no promise
 of browser persistence. Cancelled-return views use the same assistance guidance
