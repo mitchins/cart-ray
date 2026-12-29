@@ -103,6 +103,16 @@ are incompatible with activation/rollback until configuration is deliberately re
 no database rewind or historical resend is performed. There is no EP deployment or
 sending authorization implicit in using this command.
 
+For an existing installation whose review subjects are already installed, use
+`deploy --verify-existing-review-subjects` to avoid subject-seeding D1 writes.
+This explicit invocation-only option checks every configured product/store subject's
+store, test environment, ID, kind, canonical path, display name and existing publication
+counter before any deployment effects, then rechecks at the normal seed point.
+Missing, ambiguous or changed records fail closed without repair; nonzero publication
+versions and rating/count values are preserved. Without the flag, normal seeding is
+unchanged. With Reviews disabled the option is a no-op. It does not bypass schema,
+ledger, retained-build or deployment checks and does not authorize deployment.
+
 `review_requests` accepts `timing` (`off`, `receipt`, `followup`, `both`), `selection`
 (`all`, `priority`), `delay_days` and an ordered `priorities` list. Defaults encourage
 Reviews with the receipt and the highest-priority outstanding product. New checkouts
