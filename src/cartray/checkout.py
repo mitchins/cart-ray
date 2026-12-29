@@ -60,6 +60,7 @@ class CheckoutService:
     invoice_preflight: Callable[[InvoicePolicy, tuple[tuple[str, int], ...]], Awaitable[None]] | None = None
     catalogue_loader: Callable[[], Awaitable[Catalogue]] | None = None
     email_policy: CheckoutEmailPolicy | None = None
+    checkout_name_required: bool = False
 
     async def _load_catalogue(self):
         if self.catalogue is None:
@@ -74,6 +75,8 @@ class CheckoutService:
         self._validate_invoice_policy()
 
     def _validate_invoice_policy(self) -> None:
+        if type(self.checkout_name_required) is not bool:
+            raise CheckoutValidationError("checkout_name_required must be a bool")
         if self.email_policy is not None and not isinstance(self.email_policy, CheckoutEmailPolicy):
             raise RuntimeError("invalid checkout email policy")
         if type(self.invoice_creation_enabled) is not bool:
@@ -124,6 +127,7 @@ class CheckoutService:
             invoice_creation_enabled=order.invoice_creation_enabled,
             invoice_policy_json=order.invoice_policy_json,
             email_admission_json=order.email_admission_json,
+            checkout_name_required=order.checkout_name_required,
             metadata=projection_metadata(
                 order_id=order.order_id,
                 catalogue_version=order.manifest_version,
@@ -330,6 +334,7 @@ class CheckoutService:
                                        order.order_id)
             spec = replace(spec, order_id=order.order_id, customer_id=customer_id,
                 line_items=lines, invoice_creation_enabled=order.invoice_creation_enabled,
+                checkout_name_required=order.checkout_name_required,
                 invoice_policy_json=order.invoice_policy_json, email_admission_json=order.email_admission_json,
                 metadata=projection_metadata(
                 order_id=order.order_id, catalogue_version=order.manifest_version,
@@ -444,6 +449,7 @@ class CheckoutService:
             review_invitation_default_selected=self.review_invitation_default_selected,
             review_invitation_wording_version=wording_version,
             invoice_creation_enabled=self.invoice_creation_enabled or invoice_policy is not None,
+            checkout_name_required=self.checkout_name_required,
             invoice_policy_json=invoice_policy.to_json() if invoice_policy else None,
         )
 

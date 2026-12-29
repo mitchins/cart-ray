@@ -40,7 +40,7 @@ def fixture(customer_id='cus_bound'):
         'session_id': 'cs_test_binding', 'attempt_id': 'attempt_binding',
         'binding_nonce': 'nonce_binding', 'response_pi_state': 'absent',
     }
-    spec = SimpleNamespace(customer_id=customer_id,
+    spec = SimpleNamespace(customer_id=customer_id, checkout_name_required=False,
                            success_url='https://shop.example/success',
                            cancel_url='https://shop.example/cancel')
     raw = {

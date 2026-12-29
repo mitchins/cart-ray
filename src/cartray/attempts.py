@@ -61,6 +61,7 @@ class PreparedAttempt:
                 or spec.line_items != tuple((item.stripe_price_id, item.quantity) for item in order.items)
                 or spec.invoice_creation_enabled != order.invoice_creation_enabled
                 or spec.email_admission_json != order.email_admission_json
+                or spec.checkout_name_required != order.checkout_name_required
                 or (order.email_admission_json is not None and spec.customer_id is None)
                 or spec.invoice_policy_json != order.invoice_policy_json or value.get("form") != expected_form):
             raise ValueError("preparation does not match immutable order")
