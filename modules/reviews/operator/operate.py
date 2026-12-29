@@ -2069,6 +2069,15 @@ class Installation(PostPurchaseOperator):
                              "release retaining the same store subject; use a compatible release or forward fix; "
                              "databases and issued capabilities are not rewound")
 
+    def _deployed_release_configs(self):
+        deployment = self.state.get('deployment', {})
+        yield deployment.get('catalogue_config') or {}
+        source_version = deployment.get('versions', {}).get('source')
+        if source_version:
+            for previous in self.state['releases']:
+                if previous.get('versions', {}).get('source') == source_version:
+                    yield previous.get('catalogue_config') or previous
+
     def check_invoice_policy_rollback(self, release):
         """Retain pending invoice intent and purchased full-snapshot invoice access."""
         database = self.db("commerce")
@@ -2092,14 +2101,8 @@ class Installation(PostPurchaseOperator):
         if len(rows) != 1 or rows[0].get('present') not in (0, 1):
             raise ValueError('cannot verify pending invoice checkouts; inspect the commerce database')
         capability = release.get('checkout_invoice_policy_version')
-        deployment = self.state.get('deployment', {})
-        policies = [self.config.get('invoice_policy'),
-                    (deployment.get('catalogue_config') or {}).get('invoice_policy')]
-        source_version = deployment.get('versions', {}).get('source')
-        if source_version:
-            policies.extend((previous.get('catalogue_config') or previous).get('invoice_policy')
-                            for previous in self.state['releases']
-                            if previous.get('versions', {}).get('source') == source_version)
+        policies = [self.config.get('invoice_policy')]
+        policies.extend(snapshot.get('invoice_policy') for snapshot in self._deployed_release_configs())
         # Pausing email does not stop checkout: retain support while a policy can
         # still create new pending orders after the database read.
         if (rows[0]['present'] or any(policy is not None for policy in policies)) and (
@@ -2121,15 +2124,9 @@ class Installation(PostPurchaseOperator):
             if len(rows) != 1 or rows[0].get('present') not in (0, 1):
                 raise ValueError('cannot verify checkout email admission history')
             history = bool(rows[0]['present'])
-        deployment = self.state.get('deployment', {})
         policies = [self.config.get('checkout_email_policy'), release.get('checkout_email_policy'),
-                    (release.get('catalogue_config') or {}).get('checkout_email_policy'),
-                    (deployment.get('catalogue_config') or {}).get('checkout_email_policy')]
-        source_version = deployment.get('versions', {}).get('source')
-        if source_version:
-            policies.extend((previous.get('catalogue_config') or previous).get('checkout_email_policy')
-                            for previous in self.state['releases']
-                            if previous.get('versions', {}).get('source') == source_version)
+                    (release.get('catalogue_config') or {}).get('checkout_email_policy')]
+        policies.extend(snapshot.get('checkout_email_policy') for snapshot in self._deployed_release_configs())
         capability = release.get('checkout_email_policy_version')
         if (history or any(policy is not None for policy in policies)) and (
             type(capability) is not int or capability != 1
@@ -2148,13 +2145,7 @@ class Installation(PostPurchaseOperator):
             if len(rows) != 1 or type(rows[0].get('present')) is not int or rows[0]['present'] not in (0, 1):
                 raise ValueError('cannot verify checkout name policy history')
             history = bool(rows[0]['present'])
-        deployment = self.state.get('deployment', {})
-        snapshots = [self.config, release, release.get('catalogue_config') or {},
-                     deployment.get('catalogue_config') or {}]
-        source_version = deployment.get('versions', {}).get('source')
-        if source_version:
-            snapshots.extend(previous.get('catalogue_config') or previous for previous in self.state['releases']
-                             if previous.get('versions', {}).get('source') == source_version)
+        snapshots = [self.config, release, release.get('catalogue_config') or {}, *self._deployed_release_configs()]
         capability = release.get('checkout_name_collection_version')
         if (history or any(snapshot.get('checkout_name_required', False) for snapshot in snapshots)) and (
                 type(capability) is not int or capability != 1):

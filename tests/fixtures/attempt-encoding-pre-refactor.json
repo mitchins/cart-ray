@@ -1,0 +1,29 @@
+{
+  "source_commit": "4ab6fd8ca2cee26a2caf132bda73e71771bb17cc",
+  "cases": {
+    "absent": {
+      "spec_json": "{\"form\":{\"client_reference_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata[cartray_attempt_nonce]\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mode\":\"payment\"},\"spec\":{\"idempotency_key\":\"cartray-checkout-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata\":{\"title\":\"Caf\\u00e9\"}}}",
+      "spec_digest": "b2844527198083b8cca5646afe207fcc46bbc59a9dbc35c1304aeb94f3833265"
+    },
+    "false": {
+      "spec_json": "{\"form\":{\"client_reference_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata[cartray_attempt_nonce]\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mode\":\"payment\"},\"spec\":{\"idempotency_key\":\"cartray-checkout-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata\":{\"title\":\"Caf\\u00e9\"}}}",
+      "spec_digest": "b2844527198083b8cca5646afe207fcc46bbc59a9dbc35c1304aeb94f3833265"
+    },
+    "true": {
+      "spec_json": "{\"form\":{\"client_reference_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata[cartray_attempt_nonce]\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mode\":\"payment\"},\"spec\":{\"checkout_name_required\":true,\"idempotency_key\":\"cartray-checkout-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata\":{\"title\":\"Caf\\u00e9\"}}}",
+      "spec_digest": "d702bd5af88c65228cd4100fa19e2a958f3c0e714d4660b9102e87769860790c"
+    },
+    "null": {
+      "spec_json": "{\"form\":{\"client_reference_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata[cartray_attempt_nonce]\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mode\":\"payment\"},\"spec\":{\"checkout_name_required\":null,\"idempotency_key\":\"cartray-checkout-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata\":{\"title\":\"Caf\\u00e9\"}}}",
+      "spec_digest": "c29e73d5d83756a74d7b19cab094ef79d0588fcd224eaa5ec891aead70ef2120"
+    },
+    "zero": {
+      "spec_json": "{\"form\":{\"client_reference_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata[cartray_attempt_nonce]\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mode\":\"payment\"},\"spec\":{\"checkout_name_required\":0,\"idempotency_key\":\"cartray-checkout-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata\":{\"title\":\"Caf\\u00e9\"}}}",
+      "spec_digest": "27b5868ee475085c4705587544aede53d5cc9fba63c9a92a796f008acfd22efc"
+    },
+    "string": {
+      "spec_json": "{\"form\":{\"client_reference_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata[cartray_attempt_nonce]\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mode\":\"payment\"},\"spec\":{\"checkout_name_required\":\"false\",\"idempotency_key\":\"cartray-checkout-v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"metadata\":{\"title\":\"Caf\\u00e9\"}}}",
+      "spec_digest": "5daa7b7869ac3dc125e65333819df5235cdcd03335798311812ff209dd4b49be"
+    }
+  }
+}
