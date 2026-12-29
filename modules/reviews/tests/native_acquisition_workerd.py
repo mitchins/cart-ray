@@ -86,6 +86,11 @@ def synthetic_settlement(sql_path):
     dumps = list(checkout.store.connection.iterdump())
     tables = ("orders", "order_items", "stripe_events", "checkout_sessions")
     inserts = [line for table in tables for line in dumps if line.startswith(f'INSERT INTO "{table}"')]
+    # Bootstrap and additive-migration schemas can have different column order.
+    order_columns = ','.join(f'"{row["name"]}"' for row in
+                             checkout.store.connection.execute('PRAGMA table_info(orders)'))
+    inserts = [line.replace('INSERT INTO "orders"', f'INSERT INTO "orders" ({order_columns})', 1)
+               for line in inserts]
     assert len(inserts) == 9
     confirmed_outbox = [
         line for line in dumps if line.startswith('INSERT INTO "outbox"') and "'OrderConfirmed'" in line
