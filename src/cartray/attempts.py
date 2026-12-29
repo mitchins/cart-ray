@@ -30,6 +30,9 @@ class PreparedAttempt:
     def prepare(cls, spec: dict) -> PreparedAttempt:
         attempt_id, nonce = uuid4().hex, uuid4().hex
         spec = json.loads(json.dumps(spec))
+        # Default-off attempts must remain decodable after a pre-name-policy rollback.
+        if spec["spec"].get("checkout_name_required") is False:
+            del spec["spec"]["checkout_name_required"]
         spec["spec"]["idempotency_key"] = f"cartray-checkout-v2:{attempt_id}"
         spec["form"] = {**spec["form"], "client_reference_id": attempt_id,
                         "metadata[cartray_attempt_nonce]": nonce}

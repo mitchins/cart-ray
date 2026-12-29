@@ -42,6 +42,8 @@ This change does not perform that operation on any installation. Existing orders
 default off; new orders freeze the merchant choice before Customer preparation.
 Immutable creation attempts carry the same choice. Configuration changes cannot
 retrofit it onto retries, change their provider form or authorize another POST.
+Default-off preparations omit the new spec key so pre-name-policy releases can
+still decode them; a missing key decodes as false. Enabled preparations retain true.
 Known-Session recovery checks that required individual-name collection remains
 enabled and non-optional on the returned Session.
 

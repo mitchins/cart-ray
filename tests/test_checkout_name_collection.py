@@ -1,10 +1,12 @@
 """Native contact-name policy; all Stripe requests use synthetic transports."""
 
 import asyncio
+import importlib.util
 import json
 import sqlite3
+import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +18,7 @@ from test_creation_attempts import backend as backend
 
 from cartray import worker
 from cartray.attempts import PreparedAttempt
-from cartray.canonical import projection_metadata
+from cartray.canonical import CanonicalItem, projection_metadata
 from cartray.checkout import CheckoutService
 from cartray.errors import CheckoutRecoveryRequired, CheckoutValidationError, SettlementInconsistency
 from cartray.gateway import FakePaymentGateway
@@ -95,7 +97,8 @@ def test_customer_response_loss_freezes_policy_before_session_preparation(
     assert ('name_collection[individual][enabled]' in form) is original_required
     assert ('customer_update[name]' in form) is original_required
     frozen = json.loads(backend[1].execute('SELECT spec_json FROM checkout_creation_attempts').fetchone()[0])
-    assert frozen['spec']['checkout_name_required'] is original_required
+    assert frozen['spec'].get('checkout_name_required', False) is original_required
+    assert ('checkout_name_required' in frozen['spec']) is original_required
 
 
 @pytest.mark.parametrize('response', [None, {}, {'individual': {'enabled': False, 'optional': False}},
@@ -184,13 +187,73 @@ def test_legacy_preparation_defaults_off_and_policy_tampering_rejected(backend, 
         catalogue_version=order.manifest_version, items=request.items, nonce='original'))
     prepared = service._prepare_session(order, spec)
     raw = json.loads(prepared.spec_json)
-    del raw['spec']['checkout_name_required']
+    assert 'checkout_name_required' not in raw['spec']
     encoded = json.dumps(raw, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
     legacy = replace(prepared, spec_json=encoded, spec_digest=sha256(encoded.encode()).hexdigest())
     legacy.validate_order(order, 'original')
     with pytest.raises(ValueError, match='immutable order'):
         legacy.validate_order(replace(order, checkout_name_required=True), 'original')
     assert isinstance(legacy, PreparedAttempt)
+
+
+@pytest.fixture
+def pre126_decoder(monkeypatch):
+    path = Path(__file__).parent / 'fixtures/pre126_checkout_decoder.py'
+    spec = importlib.util.spec_from_file_location('cartray._pre126_checkout_decoder', path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize('kind', ['free', 'admitted-free', 'admitted-invoice'])
+def test_default_off_attempt_decodes_with_actual_pre126_contract_and_exact_identity(
+    backend, fixture_catalogue, pre126_decoder, kind,
+):
+    service, request, _ = setup(backend, fixture_catalogue,
+        product='TEST-TEMPLATE' if kind == 'admitted-invoice' else 'TEST-FREE', invoice=kind == 'admitted-invoice')
+    if kind == 'free':
+        service.email_policy = None
+        service.gateway = FakePaymentGateway()
+    run(service.checkout(request))
+    frozen, key = backend[1].execute('SELECT spec_json,idempotency_key FROM checkout_creation_attempts').fetchone()
+    old = pre126_decoder.decode({'spec_json': frozen, 'idempotency_key': key})
+    recorded = json.loads(frozen)
+    assert 'checkout_name_required' not in recorded['spec']
+    assert recorded['spec'] == json.loads(json.dumps(asdict(old)))
+    expected_form = pre126_decoder._checkout_session_form(old) | {
+        'client_reference_id': recorded['form']['client_reference_id'],
+        'metadata[cartray_attempt_nonce]': recorded['form']['metadata[cartray_attempt_nonce]'],
+    }
+    assert recorded['form'] == expected_form
+    assert urlencode(recorded['form']).encode() == urlencode(dict(sorted(expected_form.items()))).encode()
+    old_preparation = recorded | {'spec': asdict(old), 'form': expected_form}
+    assert json.dumps(old_preparation, sort_keys=True, separators=(',', ':'), ensure_ascii=True) == frozen
+    assert CheckoutSpec(**asdict(old)).checkout_name_required is False
+    # Reproduce the reviewed failure: the real old constructor must reject even explicit False.
+    incompatible = recorded | {'spec': recorded['spec'] | {'checkout_name_required': False}}
+    with pytest.raises(TypeError, match='checkout_name_required'):
+        pre126_decoder.decode({'spec_json': json.dumps(incompatible), 'idempotency_key': key})
+
+
+def test_enabled_preparation_is_retained_and_cannot_be_stripped_to_legacy(fixture_catalogue):
+    service = CheckoutService(fixture_catalogue, None, FakePaymentGateway(), checkout_name_required=True)
+    request = CheckoutRequest('required-name', fixture_catalogue.version, (CanonicalItem('TEST-FREE', 1),))
+    order = service._reconstruct_order(request)
+    spec = CheckoutSpec(order.order_id, 'unallocated', tuple((i.stripe_price_id, i.quantity) for i in order.items),
+        'https://store.invalid/success', 'https://store.invalid/cancel', projection_metadata(order_id=order.order_id,
+        catalogue_version=order.manifest_version, items=request.items, nonce='original'), checkout_name_required=True)
+    prepared = service._prepare_session(order, spec)
+    prepared.validate_order(order, 'original')
+    raw = json.loads(prepared.spec_json)
+    assert raw['spec']['checkout_name_required'] is True
+    del raw['spec']['checkout_name_required']
+    for field in NAME_FIELDS:
+        del raw['form'][field]
+    encoded = json.dumps(raw, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    tampered = replace(prepared, spec_json=encoded, spec_digest=sha256(encoded.encode()).hexdigest())
+    with pytest.raises(ValueError, match='immutable order'):
+        tampered.validate_order(order, 'original')
 
 
 @pytest.mark.parametrize('value', [None, 0, 1, 'true', {}, []])
