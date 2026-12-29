@@ -517,6 +517,9 @@ def _stripe_client(env):
 
 
 async def checkout_service_from_environment(env) -> CheckoutService:
+    raw_name_required = getattr(env, "CARTRAY_CHECKOUT_NAME_REQUIRED", None)
+    if raw_name_required is not None and raw_name_required not in ("true", "false"):
+        raise RuntimeError("checkout name configuration unavailable")
     from cartray.checkout_email_policy import CheckoutEmailPolicy
     raw_email_policy = getattr(env, "CARTRAY_CHECKOUT_EMAIL_POLICY", None)
     try:
@@ -568,6 +571,7 @@ async def checkout_service_from_environment(env) -> CheckoutService:
         environment=environment,
         invoice_policy=invoice_policy,
         email_policy=email_policy,
+        checkout_name_required=raw_name_required == "true",
         invoice_preflight=invoice_preflight,
         catalogue_loader=catalogue_loader,
     )

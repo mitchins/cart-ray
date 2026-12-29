@@ -30,6 +30,9 @@ class PreparedAttempt:
     def prepare(cls, spec: dict) -> PreparedAttempt:
         attempt_id, nonce = uuid4().hex, uuid4().hex
         spec = json.loads(json.dumps(spec))
+        # Default-off attempts must remain decodable after a pre-name-policy rollback.
+        if spec["spec"].get("checkout_name_required") is False:
+            del spec["spec"]["checkout_name_required"]
         spec["spec"]["idempotency_key"] = f"cartray-checkout-v2:{attempt_id}"
         spec["form"] = {**spec["form"], "client_reference_id": attempt_id,
                         "metadata[cartray_attempt_nonce]": nonce}
@@ -61,6 +64,7 @@ class PreparedAttempt:
                 or spec.line_items != tuple((item.stripe_price_id, item.quantity) for item in order.items)
                 or spec.invoice_creation_enabled != order.invoice_creation_enabled
                 or spec.email_admission_json != order.email_admission_json
+                or spec.checkout_name_required != order.checkout_name_required
                 or (order.email_admission_json is not None and spec.customer_id is None)
                 or spec.invoice_policy_json != order.invoice_policy_json or value.get("form") != expected_form):
             raise ValueError("preparation does not match immutable order")

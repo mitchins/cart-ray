@@ -169,7 +169,7 @@ def test_release_capability_and_rollback(tmp_path):
 
 def test_schema15_and_conflicting_history_fail_closed(tmp_path):
     install, database = migrated(tmp_path)
-    assert install.migrate()['commerce'] == 15
+    assert install.migrate()['commerce'] == 16
     columns = database.query(install.db('commerce'), 'PRAGMA table_info(orders)')
     assert any(row['name'] == 'email_admission_json' for row in columns)
     database.query(install.db('commerce'),
@@ -209,12 +209,12 @@ def test_mutually_consistent_ledgers_must_match_source(tmp_path, change):
     ledger = install.state['migration_ledgers']['commerce']
     if change == 'truncate':
         database.query(install.db('commerce'),
-                       "DELETE FROM cartray_operator_migrations WHERE namespace='commerce' AND position=15")
+                       "DELETE FROM cartray_operator_migrations WHERE namespace='commerce' AND position=16")
         ledger.pop()
     else:
         ledger[-1][change] = 'incompatible-issue116'
         database.query(install.db('commerce'),
-                       f"UPDATE cartray_operator_migrations SET {change}=? WHERE namespace='commerce' AND position=15",
+                       f"UPDATE cartray_operator_migrations SET {change}=? WHERE namespace='commerce' AND position=16",
                        ['incompatible-issue116'])
     with pytest.raises(ValueError, match='differs from source'):
         install.check_schema()

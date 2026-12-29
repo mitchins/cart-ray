@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS orders (
   subtotal_minor INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   invoice_creation_enabled INTEGER NOT NULL DEFAULT 0 CHECK(invoice_creation_enabled IN (0,1)),
+  checkout_name_required INTEGER NOT NULL DEFAULT 0 CHECK(checkout_name_required IN (0,1)),
   invoice_policy_json TEXT CHECK(invoice_policy_json IS NULL OR
     (invoice_creation_enabled=1 AND json_valid(invoice_policy_json)))
 );
@@ -324,6 +325,17 @@ class SqliteOrderStore:
         self.connection.row_factory = sqlite3.Row
         self.lease_seconds = lease_seconds
         self.connection.executescript(SCHEMA)
+        if "checkout_name_required" not in {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")
+        }:
+            try:
+                self.connection.execute("ALTER TABLE orders ADD COLUMN checkout_name_required INTEGER "
+                                        "NOT NULL DEFAULT 0 CHECK(checkout_name_required IN (0,1))")
+            except sqlite3.OperationalError:
+                if "checkout_name_required" not in {
+                    row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")
+                }:
+                    raise
         if "email_admission_json" not in {
             row["name"] for row in self.connection.execute("PRAGMA table_info(orders)")
         }:
@@ -436,8 +448,8 @@ class SqliteOrderStore:
                 """INSERT INTO orders
                    (order_id, checkout_request_id, request_fingerprint, manifest_version, items_digest,
                     currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json,
-                    email_admission_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    email_admission_json, checkout_name_required)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     order.order_id,
                     order.checkout_request_id,
@@ -450,6 +462,7 @@ class SqliteOrderStore:
                     int(order.invoice_creation_enabled),
                     order.invoice_policy_json,
                     order.email_admission_json,
+                    int(order.checkout_name_required),
                 ),
             )
             self.connection.executemany(
@@ -591,6 +604,7 @@ class SqliteOrderStore:
             invoice_creation_enabled=bool(order["invoice_creation_enabled"]),
             invoice_policy_json=order["invoice_policy_json"],
             email_admission_json=order["email_admission_json"],
+            checkout_name_required=bool(order["checkout_name_required"]),
         )
 
     def order_items(self, order_id: str) -> list[sqlite3.Row]:
@@ -1092,7 +1106,7 @@ class D1OrderStore:
             self.database.prepare(
                 "INSERT INTO orders (order_id, checkout_request_id, request_fingerprint, manifest_version, "
                 "items_digest, currency, subtotal_minor, created_at, invoice_creation_enabled, invoice_policy_json, "
-                "email_admission_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "email_admission_json, checkout_name_required) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ).bind(
                 order.order_id,
                 order.checkout_request_id,
@@ -1105,6 +1119,7 @@ class D1OrderStore:
                 int(order.invoice_creation_enabled),
                 order.invoice_policy_json,
                 order.email_admission_json,
+                int(order.checkout_name_required),
             )
         ]
         statements.extend(
@@ -1839,6 +1854,7 @@ class D1OrderStore:
             invoice_creation_enabled=bool(order["invoice_creation_enabled"]),
             invoice_policy_json=order["invoice_policy_json"],
             email_admission_json=order["email_admission_json"],
+            checkout_name_required=bool(order["checkout_name_required"]),
         )
 
     async def _checkout_start(self, request_id: str, fingerprint: str) -> CheckoutStart | None:

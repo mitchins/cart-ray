@@ -445,6 +445,9 @@ def _checkout_session_form(spec: CheckoutSpec) -> dict[str, str]:
         form["invoice_creation[enabled]"] = "true"
     if spec.invoice_policy_json is not None:
         form.update(InvoicePolicy.from_json(spec.invoice_policy_json).stripe_fields(len(spec.line_items)))
+    if spec.checkout_name_required:
+        form["name_collection[individual][enabled]"] = "true"
+        form["name_collection[individual][optional]"] = "false"
     if spec.email_admission_json is not None:
         if spec.customer_id is None:
             raise CheckoutValidationError("Session preparation requires a bound Customer")
@@ -452,5 +455,6 @@ def _checkout_session_form(spec: CheckoutSpec) -> dict[str, str]:
         form.pop("customer_creation", None)
         if spec.invoice_creation_enabled:
             form["customer_update[address]"] = "auto"
+        if spec.invoice_creation_enabled or spec.checkout_name_required:
             form["customer_update[name]"] = "auto"
     return form

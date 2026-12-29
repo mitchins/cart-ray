@@ -292,6 +292,12 @@ class StripeRecoveryMixin:
                 or raw["metadata"].get("cartray_attempt_nonce") != attempt["binding_nonce"]
                 or raw.get("success_url") != spec.success_url or raw.get("cancel_url") != spec.cancel_url):
             raise SettlementInconsistency(message)
+        if spec.checkout_name_required:
+            names = raw.get("name_collection")
+            individual = names.get("individual") if isinstance(names, dict) else None
+            if (not isinstance(individual, dict) or individual.get("enabled") is not True
+                    or individual.get("optional") is not False):
+                raise SettlementInconsistency("required individual name collection mismatch")
 
     async def _existing_projection(self, session_id, metadata, spec):
         if not isinstance(metadata, dict):

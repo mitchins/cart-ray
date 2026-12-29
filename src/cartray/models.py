@@ -137,8 +137,11 @@ class CheckoutOrder:
     invoice_creation_enabled: bool = False
     invoice_policy_json: str | None = None
     email_admission_json: str | None = None
+    checkout_name_required: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.checkout_name_required) is not bool:
+            raise CheckoutValidationError("checkout_name_required must be a bool")
         if self.email_admission_json is not None:
             from .checkout_email_policy import validate_admission
             validate_admission(self.email_admission_json)
@@ -164,8 +167,11 @@ class CheckoutSpec:
     invoice_policy_json: str | None = None
     email_admission_json: str | None = None
     customer_id: str | None = None
+    checkout_name_required: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.checkout_name_required) is not bool:
+            raise CheckoutValidationError("checkout_name_required must be a bool")
         if self.email_admission_json is not None:
             from .checkout_email_policy import validate_admission
             validate_admission(self.email_admission_json)

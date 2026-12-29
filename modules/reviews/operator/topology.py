@@ -169,6 +169,8 @@ def graph(
             },
         }
     }
+    if config.get("checkout_name_required", False):
+        nodes["source"]["vars"]["CARTRAY_CHECKOUT_NAME_REQUIRED"] = "true"
     if config.get("invoice_policy") is not None:
         from cartray.invoice_policy import InvoicePolicy
 
