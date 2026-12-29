@@ -39,9 +39,11 @@ Before authorization, reviewers must accept all of these:
 3. A reviewed forward-fix source/artifact and response plan exist for the initial
    window. Name collection remains off. Existing unresolved provider outcomes
    must not be replayed or repaired as part of this preparation.
-4. A separately approved hosted plan identifies real candidate OFF releases,
-   actual inventory indices and protected evidence destinations. Synthetic test
-   commit/version IDs are never entered into a hosted inventory.
+4. A separately approved hosted plan identifies candidate OFF source/artifact
+   identities, selection criteria and protected evidence destinations. Future
+   retained inventory indices cannot be known before deployment: resolve and
+   verify A's actual index from the real inventory after the releases exist.
+   Synthetic test commit/version IDs are never entered into a hosted inventory.
 
 ## Unavoidable Initial Window
 
@@ -89,6 +91,9 @@ op "$APPROVED_OFF_A_CHECKOUT" verify
 op "$APPROVED_OFF_A_CHECKOUT" doctor
 op "$APPROVED_OFF_A_CHECKOUT" receipt
 
+# Retain A's actual release ID, commit, versions and schema/OFF evidence here.
+# This is not a preselected future inventory index.
+
 # Distinct compatible OFF successor; this is still not permission to enable names.
 op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" build
 op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" deploy
@@ -96,7 +101,9 @@ op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" verify
 op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" doctor
 op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" receipt
 
-# A_INDEX must be the actual retained A record, not an assumed default index.
+# NOW resolve A_INDEX from the actual retained inventory, matching the recorded
+# A release ID, commit, versions, exact schema and OFF policy. Recheck immediately
+# before rollback; do not invent an index or assume the default previous release.
 op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" rollback --release "$A_INDEX"
 op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" verify
 op "$APPROVED_OFF_SUCCESSOR_CHECKOUT" doctor
@@ -151,6 +158,13 @@ Attempt bytes, digest, key, nonce and order remain fixed; no second Session or
 duplicate release/order is created by recovery. Both Reviews profiles run.
 Build artifacts, cloud version IDs and verifier responses are fake here: this is
 not a compiled hosted Worker or a real hosted rollback qualification.
+
+This isolated legacy-profile rehearsal has no `merchant_inputs` or post-purchase
+configuration. Its direct config setting is test-only: it does not qualify the
+merchant `reconfigure-catalogue`/retained-catalogue restore branch or the hosted
+merchant's post-purchase OFF rollout. Existing full operator regressions retain
+those safety checks, but are not an execution of that hosted profile. The future
+hosted plan must qualify the actual merchant profile through its supported workflow.
 
 The independent byte/SHA fixtures were captured from `4ab6fd8` before helper
 extraction. They cover ASCII escaping of non-ASCII input, absent/false identity,
