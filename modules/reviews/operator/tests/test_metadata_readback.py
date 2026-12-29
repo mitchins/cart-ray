@@ -1,0 +1,271 @@
+"""Fixed Worker/native readbacks with actual SQLite, HTTP framing and API tracking."""
+
+import copy
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pytest
+from kinglet import MockD1Database, TestClient
+from test_lifecycle import lifecycle
+from test_operations import operations
+
+from cartray.worker import create_app
+
+# isort: split
+# The fixture imports above establish the standalone operator module path.
+from metadata_readback import MetadataReadback, load_identity
+
+DB = '11111111-1111-4111-8111-111111111111'
+VERSION = '22222222-2222-4222-8222-222222222222'
+TOKEN = 'bounded-existing-token-' * 3
+
+
+@pytest.fixture
+def remote(tmp_path):
+    op, provider, cloud, _, _ = lifecycle(tmp_path)
+    op.seed_subjects()
+    old_db = op.db('commerce')
+    cloud.databases[DB] = cloud.databases.pop(old_db)
+    op.state['resources'] = {key: value for key, value in op.state['resources'].items()
+                             if not key.startswith('database:')}
+    op.state['resources']['database:commerce'] = {'id': DB, 'name': op.name('commerce')}
+    vault = op.vault()
+    op.config.update(source_mode='private', store_key='acorn-store', post_purchase_config='fixture')
+    op.post_purchase_actions = lambda: {}
+    for field in op.post_purchase_vault_fields:
+        vault[field] = TOKEN if field == 'post_purchase_token' else 'fixture'
+        op.state['secret_fingerprints'][field] = operations.digest(vault[field].encode())
+    operations.atomic_json(op.vault_path, vault)
+    op.state['deployment'] = {'versions': {'source': VERSION}}
+    provider.account = op.config['account_id']
+    evidence = {
+        'schema': 'ep.existing-uat-database-identity.v1', 'authority': 'existing-operator-oauth-read-only',
+        'account_id': op.config['account_id'], 'credentials_exported': False,
+        'database': {'uuid': DB, 'name': op.name('commerce')},
+        'db_binding': {'name': 'DB', 'type': 'd1', 'database_id': DB, 'id': DB},
+        'inventory_sha256': 'a' * 64, 'observed_at': '2026-12-29T23:38:28+00:00',
+        'source_worker': op.name('source'), 'source_version': VERSION,
+    }
+    path = tmp_path / 'identity.json'
+    operations.atomic_json(path, evidence)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    actual = {'id': VERSION, 'resources': {'bindings': [
+        {'name': 'DB', 'type': 'd1', 'database_id': DB},
+        {'name': 'CF_VERSION_METADATA', 'type': 'version_metadata'},
+        {'name': 'CARTRAY_POST_PURCHASE_TOKEN', 'type': 'secret_text'},
+        *[{'name': name, 'type': 'plain_text', 'text': value} for name, value in (
+            ('CARTRAY_ENVIRONMENT', 'test'), ('CARTRAY_INSTALLATION_ID', op.config['namespace']),
+            ('CARTRAY_MERCHANT_ID', op.config['store_key']))],
+    ]}}
+    connection = cloud.databases[DB][1]
+    database = MockD1Database()
+    connection.backup(database.conn)
+    connection.close()
+    connection = database.conn
+    cloud.databases[DB] = (cloud.databases[DB][0], connection)
+    env = {'DB': database, 'CF_VERSION_METADATA': SimpleNamespace(id=VERSION),
+           'CARTRAY_ENVIRONMENT': 'test', 'CARTRAY_POST_PURCHASE_MODE': 'disabled',
+           'CARTRAY_POST_PURCHASE_TOKEN': TOKEN, 'CARTRAY_MERCHANT_ID': op.config['store_key'],
+           'CARTRAY_INSTALLATION_ID': op.config['namespace']}
+    client = TestClient(create_app(), env=env)
+    events = []
+    connection.set_trace_callback(lambda sql: events.append(('sqlite', sql)))
+
+    def version(name):
+        events.append(('version', name))
+        return copy.deepcopy(actual)
+
+    def request(url, method='GET', *args, **kwargs):
+        events.append(('request', url, method))
+        assert url == f'workers/scripts/{op.name("source")}/subdomain' and method == 'GET'
+        return {'enabled': False, 'previews_enabled': False}
+
+    def no_d1_rest(*args, **kwargs):
+        pytest.fail('remote metadata must not use D1 REST or SQL interception')
+
+    def send(payload, headers=None, raw=None):
+        body = json.dumps(payload) if raw is None else raw
+        return client.request('POST', '/internal/operator-readback', data=body,
+                              headers={'content-type': 'application/json', 'content-length': str(len(body.encode())),
+                                       'authorization': 'Bearer ' + TOKEN, **(headers or {})})
+
+    def private(service, route, body=None, token=None, method='POST'):
+        events.append(('private', service, route, body))
+        assert service == 'SOURCE' and route == '/internal/operator-readback' and method == 'POST'
+        assert token == TOKEN
+        status, _, raw = send(body)
+        if status != 200:
+            raise operations.CloudError('fixed metadata unavailable')
+        return json.loads(raw)
+
+    provider.version, provider.request, provider.query = version, request, no_d1_rest
+    op.private = private
+    op.metadata_readback = MetadataReadback(op, path, digest)
+    return SimpleNamespace(op=op, cloud=cloud, actual=actual, events=events, env=env, evidence=evidence,
+                           path=path, digest=digest, connection=connection, send=send)
+
+
+def test_fixed_metadata_preserves_actual_schema_suppression_subjects_and_fence(remote):
+    before = list(remote.connection.iterdump())
+    remote.events.clear()
+    remote.op.check_schema()
+    remote.op.pin_suppression()
+    remote.op.verify_existing_review_subjects()
+    assert remote.op.post_purchase_fence()['status'] == 'uninitialised'
+    events = list(remote.events)
+    assert list(remote.connection.iterdump()) == before
+    reads = [event for event in events if event[0] == 'private']
+    assert reads and all(set(event[3]) == {'operation', 'arguments'} for event in reads)
+    assert all(event[1].startswith('SELECT') for event in events if event[0] == 'sqlite')
+    assert sum(event[0] == 'version' for event in events) >= 2 * len(reads)
+
+
+@pytest.mark.parametrize('mutation', ['uuid', 'duplicate', 'version', 'scope', 'auth', 'version-binding'])
+def test_live_control_plane_drift_rejects_before_any_worker_read(remote, mutation):
+    bindings = remote.actual['resources']['bindings']
+    if mutation == 'uuid':
+        bindings[0]['database_id'] = '33333333-3333-4333-8333-333333333333'
+    elif mutation == 'duplicate':
+        bindings.append(dict(bindings[0]))
+    elif mutation == 'version':
+        remote.actual['id'] = '33333333-3333-4333-8333-333333333333'
+    elif mutation == 'scope':
+        next(item for item in bindings if item['name'] == 'CARTRAY_ENVIRONMENT')['text'] = 'live'
+    else:
+        name = 'CARTRAY_POST_PURCHASE_TOKEN' if mutation == 'auth' else 'CF_VERSION_METADATA'
+        bindings[:] = [item for item in bindings if item['name'] != name]
+    with pytest.raises(ValueError):
+        remote.op.read_operator_metadata('migration-namespaces')
+    assert not any(event[0] in ('private', 'sqlite') for event in remote.events)
+
+
+def test_binding_is_rechecked_after_worker_observation(remote):
+    private = remote.op.private
+
+    def drift(*args):
+        result = private(*args)
+        remote.actual['resources']['bindings'][0]['database_id'] = '33333333-3333-4333-8333-333333333333'
+        return result
+
+    remote.op.private = drift
+    with pytest.raises(ValueError, match='binding differs'):
+        remote.op.read_operator_metadata('migration-namespaces')
+
+
+def test_worker_version_must_agree_with_independent_control_plane(remote):
+    remote.env['CF_VERSION_METADATA'].id = '33333333-3333-4333-8333-333333333333'
+    with pytest.raises(ValueError, match='response identity'):
+        remote.op.read_operator_metadata('migration-namespaces')
+
+
+@pytest.mark.parametrize('payload', [
+    {'operation': 'SELECT * FROM orders', 'arguments': {}},
+    {'operation': 'migration-namespaces', 'arguments': {}, 'sql': 'DELETE FROM orders'},
+    {'operation': 'migration-ledger', 'arguments': {'namespace': 'orders'}},
+    {'operation': 'review-counter', 'arguments': {'subject_id': 'x', 'store_key': 'other'}},
+    {'operation': 'suppression-current', 'arguments': {'database_id': DB}},
+    {'operation': [], 'arguments': {}},
+])
+def test_endpoint_rejects_sql_or_other_scope_without_a_query(remote, payload):
+    status, _, _ = remote.send(payload)
+    assert status == 404
+    assert not any(event[0] == 'sqlite' for event in remote.events)
+
+
+@pytest.mark.parametrize('change', ['token', 'environment', 'missing-token', 'version', 'duplicate-json', 'large'])
+def test_endpoint_auth_framing_and_environment_fail_closed(remote, change):
+    headers, raw = {}, None
+    if change == 'token':
+        headers['authorization'] = 'Bearer wrong'
+    elif change == 'environment':
+        remote.env['CARTRAY_ENVIRONMENT'] = 'live'
+    elif change == 'missing-token':
+        remote.env['CARTRAY_POST_PURCHASE_TOKEN'] = ''
+    elif change == 'version':
+        remote.env['CF_VERSION_METADATA'].id = ''
+    elif change == 'duplicate-json':
+        raw = '{"operation":"migration-namespaces","operation":"post-purchase-fence","arguments":{}}'
+    else:
+        raw = ' ' * 4097
+    status, _, _ = remote.send({'operation': 'migration-namespaces', 'arguments': {}}, headers, raw)
+    assert status == 404
+    assert not any(event[0] == 'sqlite' for event in remote.events)
+
+
+def test_pin_is_required_and_evidence_cannot_be_substituted(remote):
+    with pytest.raises(ValueError, match='digest'):
+        load_identity(remote.path, 'b' * 64)
+    remote.path.chmod(0o666)
+    with pytest.raises(ValueError, match='protected'):
+        load_identity(remote.path, remote.digest)
+
+
+@pytest.mark.parametrize('field', ['account_id', 'source_worker', 'database'])
+def test_independently_captured_scope_must_match_installation(remote, field):
+    evidence = dict(remote.evidence)
+    evidence[field] = {'uuid': DB, 'name': 'wrong-name'} if field == 'database' else 'wrong'
+    operations.atomic_json(remote.path, evidence)
+    digest = hashlib.sha256(remote.path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match='pinned'):
+        MetadataReadback(remote.op, remote.path, digest)
+
+
+def test_remote_subject_failure_precedes_deployment_effects(remote, monkeypatch):
+    remote.connection.execute("DELETE FROM native_publication_versions WHERE subject_id='acorn-growing-kit'")
+    remote.connection.commit()
+    monkeypatch.setattr(remote.op, 'require_post_purchase_off', lambda: pytest.fail('deployment effect'))
+    with pytest.raises(ValueError, match='publication counter'):
+        remote.op.deploy(verify_existing_review_subjects=True)
+
+
+def test_remote_counters_preserve_nonzero_values(remote):
+    remote.connection.execute('UPDATE native_publication_versions SET '
+                              'version=9,contribution_count=4,rated_count=2,rating_sum=8')
+    remote.connection.commit()
+    before = list(remote.connection.iterdump())
+    remote.op.verify_existing_review_subjects()
+    assert list(remote.connection.iterdump()) == before
+
+
+def test_endpoint_does_not_silently_truncate_metadata(remote):
+    remote.connection.executemany('INSERT INTO cartray_operator_migrations VALUES (?,?,?,?)',
+                                 [(f'foreign-{i}', 1, f'foreign-{i}', 'foreign') for i in range(257)])
+    remote.connection.commit()
+    status, _, _ = remote.send({'operation': 'migration-namespaces', 'arguments': {}})
+    assert status == 404
+
+
+@pytest.mark.parametrize('change,method', [
+    ("UPDATE cartray_operator_migrations SET checksum='changed' WHERE namespace='commerce' AND position=1",
+     'check_schema'),
+    ("INSERT INTO post_purchase_installation VALUES (1,'foreign','test')", 'post_purchase_fence'),
+])
+def test_native_ledger_suppression_and_fence_guards_remain_authoritative(remote, change, method):
+    remote.connection.execute(change)
+    remote.connection.commit()
+    with pytest.raises(ValueError):
+        getattr(remote.op, method)()
+
+
+def test_private_visibility_is_independently_enforced(remote):
+    remote.op.api.request = lambda *_: {'enabled': True, 'previews_enabled': False}
+    with pytest.raises(ValueError, match='remain private'):
+        remote.op.read_operator_metadata('migration-namespaces')
+    assert not any(event[0] == 'private' for event in remote.events)
+
+
+def test_suppression_guard_compares_real_registry_to_vault_derived_check(remote):
+    vault = remote.op.vault()
+    vault['recipient_hash'] = 'changed-fixture-key-' * 3
+    operations.atomic_json(remote.op.vault_path, vault)
+    remote.op.state['secret_fingerprints']['recipient_hash'] = operations.digest(vault['recipient_hash'].encode())
+    with pytest.raises(ValueError, match='suppression key identity mismatch'):
+        remote.op.pin_suppression()
+
+
+@pytest.mark.parametrize('method', ['migrate', 'seed_subjects', 'receipt', 'deploy'])
+def test_metadata_only_unsupported_operation_rejects_before_any_action(remote, method):
+    with pytest.raises(ValueError, match='metadata'):
+        getattr(remote.op, method)()
+    assert remote.events == []

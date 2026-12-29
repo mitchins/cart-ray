@@ -26,6 +26,7 @@ from cartray.errors import (
     WebhookValidationError,
 )
 from cartray.models import CheckoutRecoveryStatus, CheckoutRequest
+from cartray.operator_metadata import read_metadata
 from cartray.order_access import (
     exchange_browser_proof,
     issue_order_access,
@@ -132,6 +133,48 @@ def create_app(
             return Response({"path": path + "#token=" + quote(token, safe="")}, headers=headers)
         except Exception:
             return Response({"error": "order unavailable"}, status=404, headers=headers)
+
+    @app.post("/internal/operator-readback")
+    async def operator_readback(request):
+        headers = {"Cache-Control": "no-store"}
+        try:
+            token = _required_env(request.env, "CARTRAY_POST_PURCHASE_TOKEN")
+            if (_test_environment(request.env) != "test" or request.query_string or len(token) < 32
+                    or getattr(request.env, "CARTRAY_POST_PURCHASE_MODE", None) not in ("disabled", "test")
+                    or not hmac.compare_digest((_request_header(request, "authorization") or "").encode(),
+                                               ("Bearer " + token).encode())):
+                raise ValueError("unavailable")
+            version = getattr(getattr(request.env, "CF_VERSION_METADATA", None), "id", None)
+            if not isinstance(version, str) or not re.fullmatch(r"[a-f0-9-]{36}", version):
+                raise ValueError("unavailable")
+            length = _request_header(request, "content-length")
+            if length is None or not length.isdigit() or not 1 <= int(length) <= 4096:
+                raise ValueError("unavailable")
+            raw = await request.bytes()
+            if len(raw) != int(length):
+                raise ValueError("unavailable")
+
+            def unique_keys(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate key")
+                    result[key] = value
+                return result
+
+            data = json.loads(raw, object_pairs_hook=unique_keys)
+            if not isinstance(data, dict) or set(data) != {"operation", "arguments"}:
+                raise ValueError("unavailable")
+            merchant = _required_env(request.env, "CARTRAY_MERCHANT_ID")
+            installation = _required_env(request.env, "CARTRAY_INSTALLATION_ID")
+            rows = await asyncio.wait_for(read_metadata(
+                request.env.DB, data["operation"], data["arguments"],
+                merchant=merchant, installation=installation), timeout=5)
+            return Response({"format": 1, "operation": data["operation"], "rows": rows,
+                             "version_id": version, "store_key": merchant, "installation_id": installation},
+                            headers=headers)
+        except Exception:
+            return Response({"error": "metadata unavailable"}, status=404, headers=headers)
 
     @app.route("/review-unsubscribe", methods=["GET", "POST"])
     async def review_unsubscribe(request):

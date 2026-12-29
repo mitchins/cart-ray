@@ -1,9 +1,9 @@
-# Fixed UAT Operator Readback Proposal
+# Fixed UAT Operator Readback
 
-Source proposal only, based on merged main
-`953c8f18bcc20836961020e9fefe6e91c4df6f06`. No endpoint is implemented or
-installed by this document. No credential, migration, activation or provider
-operation is authorized by this proposal.
+Implemented on a separate source branch based on merged main
+`953c8f18bcc20836961020e9fefe6e91c4df6f06`. The endpoint is not installed remotely
+by this change. No credential, migration, activation or provider operation has
+run. The original proposal filename is retained to keep the source history clear.
 
 ## Preserve Existing Authority
 
@@ -29,7 +29,8 @@ and require the response's `CF_VERSION_METADATA.id` to equal that same active
 version. Trust only a reviewed retained predecessor or approved successor; a
 Worker response cannot enroll a version or database.
 
-The DB name is independently observed at bootstrap, not observed live through
+The owner-approved identity change is explicit: the DB name is independently
+observed at bootstrap, not observed live through
 Worker bindings. Bindings expose UUID, not authoritative database name. If the
 old guard's *fresh name lookup on every invocation* remains mandatory, the
 minimum additional step is an authorized operator OAuth identity refresh for
@@ -38,28 +39,23 @@ bootstrap name plus freshly verified immutable UUID, not live name attestation.
 No account-wide D1 token, name constant, SQL proxy or metadata exception closes
 this distinction.
 
-## Minimal Code Surface
+## Implemented Surface
 
-Use the existing source Worker and its existing `DB` binding. Add a bounded,
-default-disabled private POST operation, for example
-`/internal/operator-readback`, using the existing protected post-purchase token
+The existing source Worker and its existing `DB` binding now provide a bounded
+authenticated POST operation at `/internal/operator-readback`, using the existing protected post-purchase token
 and existing authenticated service-binding transport. Public storefront routes
 must continue rejecting this internal path. No new Worker, broker, queue,
 database, secret or public gateway is required. Existing authorized operator
 access must install and verify the endpoint before the limited publisher relies
 on it; there is no safe self-bootstrap using the old Worker.
 
-Add an explicit native method rather than overriding `api.query`:
+The explicit native method is used instead of overriding `api.query`:
 
 ```python
-def read_operator_metadata(self, operation, arguments=None):
-    # Default: execute this operation's fixed SELECT locally through the D1 API.
-    # Opt-in: verify bootstrap/live binding authority, call the existing Worker,
-    # validate the typed bounded result and recheck its active version.
-    ...
+installation.read_operator_metadata("migration-ledger", {"namespace": "commerce"})
 ```
 
-One shared operation-definition module can supply fixed statements to both the
+One shared operation-definition module supplies fixed statements to both the
 normal native path and the source Worker. No request contains SQL, database ID,
 store, environment, table name, key material or arbitrary filters. Worker scope
 comes from its existing test-only merchant/installation bindings.
@@ -70,16 +66,17 @@ comes from its existing test-only merchant/installation bindings.
 | `migration-ledger` | one of commerce/subscriber/reviews/context | `check_schema`: exact ordered position/path/checksum rows and source comparison |
 | `suppression-key-current` | none | `pin_suppression`: existing key version/check compared to the local vault-derived value |
 | `post-purchase-fence` | none | `post_purchase_fence`: existing full status/classification/watermark guards |
-| `review-subject` | bounded subject ID and canonical path | verifier: exact identity, case-insensitive path collision, display-name and single-counter checks |
+| `review-subject` | bounded subject ID and canonical path | verifier: exact identity and case-insensitive path collision |
+| `review-name` / `review-counter` | bounded subject ID | verifier: exact display-name and single-counter checks |
 
-The `review-subject` result contains three distinct row sets; do not collapse
-them into an existence Boolean or join away duplicates. Preserve the verifier's
+The three subject operations return distinct row sets; they do not collapse
+them into an existence Boolean or join away duplicates. They preserve the verifier's
 exact comparisons and nonzero counter values. Each operation is SELECT-only,
 rejects unknown fields/operations, enforces a small body/response/time/row bound,
 and fails rather than silently truncating. No customer email, review body,
 secret, order payload or execution identity is returned.
 
-Switch only these named read call sites. `assert_resources` must retain the
+Only these named read call sites switch transport. `assert_resources` retains the
 independent bootstrap plus live-control-plane identity path above; it cannot be
 replaced by the metadata endpoint. Default D1-backed behavior, source ledger
 checks and all write paths remain unchanged. Migration, seed, snapshot import,
@@ -87,9 +84,45 @@ receipt exports and arbitrary operator requests are not remotely enabled by
 this transport. The existing fence classifier should be shared without its
 installer/import dependencies so Worker code cannot invoke initialization.
 
+## Selecting The Transport
+
+The parent-captured evidence uses schema
+`ep.existing-uat-database-identity.v1`, including the actual database name/UUID,
+source Worker/version/binding, account, inventory digest and observation time.
+Its SHA-256 digest must come from protected executor configuration, not from a
+staff request or a candidate artifact. Both the evidence file and the digest are
+required; no automatic fallback to D1 REST occurs on a failed metadata read.
+The parser rejects substituted, symlinked, writable or malformed evidence.
+
+Programmatic construction retains all existing method APIs:
+
+```python
+installation = Installation(
+    directory, credentials, api,
+    operator_identity_evidence=protected_evidence_path,
+    operator_identity_sha256=trusted_evidence_digest,
+)
+installation.deploy(verify_existing_review_subjects=True)
+```
+
+The CLI equivalents are global `--operator-identity-evidence FILE` and
+`--operator-identity-sha256 HEX64`, followed by the supported command. Supported
+commands are build, deploy, verify, doctor, pause and the two existing catalogue/
+test-recipient reconfigurations. Deploy must also explicitly select
+`--verify-existing-review-subjects`. Migration, subject seeding and customer/
+delivery receipt exports fail closed in metadata-only mode. The `SOURCE`
+service-binding transport permits only this fixed POST path.
+
+The existing operator first installs a reviewed endpoint-capable source release
+through the normal authorized build/deploy path without metadata flags, using
+verify-existing mode. The limited publisher cannot bootstrap from an old source
+version missing the endpoint. The endpoint reuses `CARTRAY_POST_PURCHASE_TOKEN`;
+no separate token or environment-variable permission is introduced. Missing or
+invalid existing authentication fails closed before a database read.
+
 ## Qualification Before Any Hosted Use
 
-Use actual SQLite migrations and fake API action/query recording to compare
+Tests use actual SQLite migrations and fake API action/query recording to compare
 direct and remote operation results and errors. Test wrong/missing/duplicate
 UUID bindings, wrong bootstrap name/account/script, writable or substituted
 trust evidence, stale or unexpected Worker version, before/after version drift,
