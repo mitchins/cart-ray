@@ -19,6 +19,11 @@ def customer_request(order_id, admission):
                        "form": {"email": json.loads(admission)["email"]}}, sort_keys=True, separators=(",", ":"))
 
 
+def _encode_attempt(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return encoded, sha256(encoded.encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class PreparedAttempt:
     attempt_id: str
@@ -36,16 +41,16 @@ class PreparedAttempt:
         spec["spec"]["idempotency_key"] = f"cartray-checkout-v2:{attempt_id}"
         spec["form"] = {**spec["form"], "client_reference_id": attempt_id,
                         "metadata[cartray_attempt_nonce]": nonce}
-        encoded = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return cls(attempt_id, encoded, sha256(encoded.encode()).hexdigest(), nonce)
+        encoded, digest = _encode_attempt(spec)
+        return cls(attempt_id, encoded, digest, nonce)
 
     def validate_order(self, order, projection_nonce):
         from .canonical import CanonicalItem, projection_metadata
         from .models import CheckoutSpec
         from .stripe import _checkout_session_form
         value = json.loads(self.spec_json)
-        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        if canonical != self.spec_json or sha256(canonical.encode()).hexdigest() != self.spec_digest:
+        canonical, digest = _encode_attempt(value)
+        if canonical != self.spec_json or digest != self.spec_digest:
             raise ValueError("invalid preparation digest")
         raw_spec = value["spec"]
         raw_spec["line_items"] = tuple(tuple(line) for line in raw_spec["line_items"])

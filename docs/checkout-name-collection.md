@@ -54,6 +54,11 @@ name-enabled orders or configured/deployed intent remain, even if current config
 was disabled. Retained supported releases restore their own merchant choice.
 Databases and existing orders are never rewound or edited to disable this policy.
 
+The independent schema/key guard still applies: **a release recorded before 0016
+is ineligible after 0016, even when name collection is off**. Default-off decoding
+compatibility does not authorize native cross-schema rollback. See the
+[migration-window and same-ledger fallback runbook](checkout-name-fallback-runbook.md).
+
 ## Qualification Boundary
 
 Offline tests prove request construction and immutable recovery, not that a

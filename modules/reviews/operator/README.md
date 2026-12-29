@@ -152,6 +152,11 @@ selects a recorded compatible **OFF** application release. It never rewinds D1 o
 down-migrations. An incompatible schema/key contract requires a forward fix or separate recovery.
 Corrected merchant packages can be snapshotted with `build --merchant-inputs PATH` while OFF.
 
+Name-collection migration 0016 makes pre-0016 release records ineligible even when
+the feature is off. Decoder compatibility is not rollback eligibility. The
+[same-ledger fallback runbook](../../../docs/checkout-name-fallback-runbook.md)
+defines the initial forward-fix-only window and qualification gate before enabling names.
+
 `doctor` verifies actual deployed versions, bindings, schema checksums, visibility and the retained
 checkpoint. Resolve its specific diagnostic before activation. Provider uncertainty is inspected
 and reconciled through `scripts/post_purchase_recovery.py`; inspect receipt/follow-up identity,
