@@ -122,8 +122,10 @@ existing operator OAuth access. The DB name is pinned at bootstrap; live source
 control-plane reads independently verify the immutable DB UUID and retained active
 version before and after ordinary operations. Read-only subject scans instead
 bracket the batch with those full checks; every response must match the pinned
-version and scope, and private visibility is still checked before and after every
-request. A failed closing check blocks deployment. These sampled observations do
+version and scope. Adjacent reads share one private-visibility boundary: opening
+identity, each successful post-read check, and closing identity. A boundary older
+than one second is refreshed before another read; failures invalidate it. A failed
+closing check blocks deployment. These sampled observations do
 not guarantee detection of every transient out-of-band change. This is an explicit
 change from a fresh D1-name lookup per call, not a constant Worker attestation.
 The transport accepts only named SELECT operations and reuses existing source

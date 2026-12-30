@@ -7,6 +7,7 @@ import re
 import stat
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 
 from operator_https_readback import read_https, validate_origin
 
@@ -63,6 +64,8 @@ def load_identity(path, expected_sha256):
 
 
 class MetadataReadback:
+    BOUNDARY_MAX_AGE = 1.0
+
     def __init__(self, installation, path, expected_sha256, source_context=None, readback_origin=None):
         self.installation = installation
         self.readback_origin = validate_origin(readback_origin) if readback_origin is not None else None
@@ -70,6 +73,7 @@ class MetadataReadback:
         self.check_scope()
         self.source_provenance = SourceProvenance(installation.api, self.identity, source_context)
         self._batch_version = None
+        self._batch_visibility_at = None
 
     @contextmanager
     def batch(self):
@@ -78,10 +82,12 @@ class MetadataReadback:
             raise ValueError("operator metadata read batches cannot be nested")
         version = self.live_identity()
         self._batch_version = version
+        self._batch_visibility_at = monotonic()
         try:
             yield
         finally:
             self._batch_version = None
+            self._batch_visibility_at = None
             if self.live_identity() != version:
                 raise ValueError("operator readback source changed during observation")
 
@@ -139,10 +145,14 @@ class MetadataReadback:
         statement(operation, arguments, merchant=op.config["store_key"], installation=op.config["namespace"])
         self.check_scope()
         version = self._batch_version if self._batch_version is not None else self.live_identity()
-        if self._batch_version is not None:
-            self.private_visibility()
         payload = {"operation": operation, "arguments": arguments}
         token = op.vault()["post_purchase_token"]
+        if self._batch_version is not None and (self._batch_visibility_at is None
+                or not 0 <= monotonic() - self._batch_visibility_at <= self.BOUNDARY_MAX_AGE):
+            self.private_visibility()
+            self._batch_visibility_at = monotonic()
+        if self._batch_version is not None:
+            self._batch_visibility_at = None
         if self.readback_origin is None:
             result = op.private("SOURCE", PATH, payload, token)
         else:
@@ -160,4 +170,6 @@ class MetadataReadback:
                 raise ValueError("operator readback source changed during observation")
         else:
             self.private_visibility()
+            # This completed check also brackets the next immediately successive read.
+            self._batch_visibility_at = monotonic()
         return rows
