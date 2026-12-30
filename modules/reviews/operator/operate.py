@@ -1434,7 +1434,9 @@ class Installation(PostPurchaseOperator):
         }
         return self.api.upload(self.name(role), self.artifact_modules(role, build), metadata)
 
-    def deploy(self):
+    def deploy(self, *, verify_existing_review_subjects=False):
+        if verify_existing_review_subjects:
+            self.verify_existing_review_subjects()
         if self.state.get("post_purchase_provider_migration", {}).get("status") == "staging":
             raise ValueError("resume credential reconfiguration before deployment")
         self.require_post_purchase_off()
@@ -1500,7 +1502,10 @@ class Installation(PostPurchaseOperator):
         self.api.request(f"workers/scripts/{self.name('source')}/schedules", "PUT",
                          [{"cron": "0 * * * *"}] + ([{"cron":"* * * * *"}] if self.consolidated else []))
         self.render(progress["versions"])
-        self.seed_subjects()
+        if verify_existing_review_subjects:
+            self.verify_existing_review_subjects()
+        else:
+            self.seed_subjects()
         self.deploy_storefront(build)
         if self.has_post_purchase:
             for role in POST_PURCHASE_ROLES:
@@ -1524,20 +1529,53 @@ class Installation(PostPurchaseOperator):
         self.save()
         return {"commit": build["commit"], "versions": progress["versions"], "activated": False}
 
-    def seed_subjects(self):
-        if not self.config["reviews_enabled"]:
-            return
+    def configured_review_subjects(self):
         subjects = self.config.get("subject_details", [
             ("acorn-growing-kit", "/products/acorn-growing-kit/", "Acorn growing kit"),
             ("woodland-planter", "/products/woodland-planter/", "Woodland planter"),
         ])
+        store_subject = self.config.get("store_review_subject")
+        if store_subject is not None:
+            subjects = [*subjects, (store_subject["subject_id"], store_subject["path"], store_subject["name"])]
+        return [(subject, "store" if store_subject is not None and subject == store_subject["subject_id"]
+                 else "product", path, label) for subject, path, label in subjects]
+
+    def verify_existing_review_subjects(self):
+        if not self.config["reviews_enabled"]:
+            return
+        store = self.config.get("store_key", "acorn-store")
+        for subject, kind, path, label in self.configured_review_subjects():
+            scope = [store, "test", subject]
+            rows = self.api.query(
+                self.db("reviews"),
+                "SELECT store_key,environment,subject_id,kind,canonical_path FROM review_subjects "
+                "WHERE store_key=? AND environment=? AND (subject_id=? OR lower(canonical_path)=?)",
+                [*scope, path.casefold()],
+            )
+            names = self.api.query(
+                self.db("reviews"),
+                "SELECT public_name FROM review_subject_display_names "
+                "WHERE store_key=? AND environment=? AND subject_id=?", scope,
+            )
+            counters = self.api.query(
+                self.db("reviews"),
+                "SELECT version,contribution_count,rated_count,rating_sum FROM native_publication_versions "
+                "WHERE store_key=? AND environment=? AND subject_id=?", scope,
+            )
+            if (rows != [{"store_key": store, "environment": "test", "subject_id": subject,
+                          "kind": kind, "canonical_path": path}]
+                    or names != [{"public_name": label}] or len(counters) != 1):
+                raise ValueError("existing review subject identity, kind, path, name or publication counter "
+                                 "is missing, ambiguous or changed; no automatic repair is performed")
+
+    def seed_subjects(self):
+        if not self.config["reviews_enabled"]:
+            return
         store = self.config.get("store_key", "acorn-store")
         store_subject = self.config.get("store_review_subject")
         if store_subject is not None:
             self.check_installed_store_subject(store_subject)
-            subjects = [*subjects, (store_subject["subject_id"], store_subject["path"], store_subject["name"])]
-        for subject, path, label in subjects:
-            kind = "store" if store_subject is not None and subject == store_subject["subject_id"] else "product"
+        for subject, kind, path, label in self.configured_review_subjects():
             self.api.query(
                 self.db("reviews"),
                 "INSERT INTO review_subjects VALUES (?,'test',?,?,?) ON CONFLICT DO NOTHING",
@@ -2408,6 +2446,9 @@ def main():
     plan.add_argument("--config", type=Path, required=True)
     for name in ("provision", "migrate", "build", "deploy", "verify", "doctor", "upgrade", "receipt", "pause"):
         command = commands.add_parser(name)
+        if name == 'deploy':
+            command.add_argument('--verify-existing-review-subjects', action='store_true',
+                                 help='require existing exact review subjects and counters; never seed or repair')
         if name == 'build':
             inputs = command.add_mutually_exclusive_group()
             inputs.add_argument('--refresh-clients', action='store_true',
@@ -2487,6 +2528,8 @@ def main():
                     result = installation.rollback(args.release)
                 elif args.command == "upgrade":
                     result = installation.upgrade()
+                elif args.command == 'deploy':
+                    result = installation.deploy(verify_existing_review_subjects=args.verify_existing_review_subjects)
                 elif args.command == 'build':
                     if args.order_access_presentation and not args.refresh_clients:
                         raise ValueError('--order-access-presentation requires --refresh-clients')
