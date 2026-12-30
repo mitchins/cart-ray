@@ -19,12 +19,13 @@ CONTEXT_FIELDS = {'operation_id', 'request_sha256', 'claim_id', 'native_source',
 PROOF_FIELDS = CONTEXT_FIELDS | {'schema', 'account_id', 'source_worker', 'database_uuid',
                                  'bootstrap_source_version', 'main_module', 'compatibility_date',
                                  'compatibility_flags', 'expectations'}
-SETTINGS_FIELDS = {'main_module', 'compatibility_date', 'compatibility_flags', 'bindings'}
+DEFAULT_USAGE_MODEL = 'standard'
+SETTINGS_FIELDS = {'main_module', 'compatibility_date', 'compatibility_flags', 'bindings', 'usage_model'}
 VERSION_METADATA_FIELDS = {'id', 'modules', 'number', 'created_on', 'author_id', 'author_email',
                            'annotations', 'source', 'startup_time_ms', 'urls'}
 EMPTY_EXECUTION_FIELDS = {'assets': {}, 'migrations': {}, 'migration_tag': '', 'main_script_base64': '',
                           'limits': {}, 'placement': {}, 'cache_options': {}, 'containers': [], 'exports': {},
-                          'exports_reconciliation': {}, 'package_dependencies': [], 'usage_model': ''}
+                          'exports_reconciliation': {}, 'package_dependencies': []}
 BINDING_FIELDS = {'plain_text': {'name', 'type', 'text'}, 'd1': {'name', 'type', 'id', 'database_id'},
                   'service': {'name', 'type', 'service', 'environment', 'entrypoint'},
                   'ratelimit': {'name', 'type', 'namespace_id', 'simple'},
@@ -150,6 +151,7 @@ def normalized_bindings(bindings, *, mode=None):
 def source_settings(value, *, mode=None):
     if (not isinstance(value, dict) or value.get('main_module') != 'worker.py'
             or set(value) - SETTINGS_FIELDS - VERSION_METADATA_FIELDS - EMPTY_EXECUTION_FIELDS.keys() - {'env'}
+            or value.get('usage_model', DEFAULT_USAGE_MODEL) != DEFAULT_USAGE_MODEL
             or not isinstance(value.get('compatibility_date'), str)
             or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value['compatibility_date'])
             or not isinstance(value.get('compatibility_flags'), list)
@@ -159,14 +161,14 @@ def source_settings(value, *, mode=None):
                    for key, empty in EMPTY_EXECUTION_FIELDS.items())):
         raise ValueError('unsupported source execution configuration')
     bindings = normalized_bindings(value.get('bindings'), mode=mode)
-    if value.get('env') is not None:
+    if 'env' in value:
         alias = {item['name']: {key: field for key, field in item.items() if key != 'name'}
                  for item in value['bindings']}
-        if value['env'] != alias:
+        if not isinstance(value['env'], dict) or canonical(value['env']) != canonical(alias):
             raise ValueError('source binding alias differs from bindings')
     return {'main_module': 'worker.py', 'compatibility_date': value['compatibility_date'],
             'compatibility_flags': sorted(value['compatibility_flags']),
-            'bindings': bindings}
+            'bindings': bindings, 'usage_model': DEFAULT_USAGE_MODEL}
 
 
 def settings_digest(value, *, mode=None):

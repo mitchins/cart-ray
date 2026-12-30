@@ -107,6 +107,25 @@ def test_successor_deployment_accepts_only_the_exact_successor_variant(provenanc
         provenance.verifier.verify(SUCCESSOR, mode='test', successor=True)
 
 
+def test_actual_provider_standard_model_is_explicitly_bound_with_default_equivalence(provenance):
+    actual = provenance.versions[SUCCESSOR]
+    absent = proof.source_settings(actual)
+    assert absent['usage_model'] == 'standard'
+    actual['usage_model'] = 'standard'
+    actual['env'] = {item['name']: {key: value for key, value in item.items() if key != 'name'}
+                     for item in actual['bindings']}
+    assert proof.source_settings(actual) == absent
+    assert proof.settings_digest(actual) == proof.digest(proof.canonical(absent))
+    provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+
+
+@pytest.mark.parametrize('model', ['bundled', 'unbound', 'future', '', None, False, {}])
+def test_only_the_approved_standard_usage_model_is_supported(provenance, model):
+    provenance.versions[SUCCESSOR]['usage_model'] = model
+    with pytest.raises(ValueError, match='unsupported source execution'):
+        provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+
+
 @pytest.mark.parametrize('field,value', [
     ('limits', {'cpu_ms': 1, 'subrequests': 0}),
     ('placement', {'mode': 'smart'}),
@@ -143,6 +162,24 @@ def test_provider_binding_alias_cannot_hide_different_configuration(provenance):
     actual['env'] = {'DB': {'type': 'd1', 'database_id': BOOTSTRAP}}
     with pytest.raises(ValueError, match='binding alias'):
         provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+
+
+def test_explicit_null_binding_alias_is_not_an_absent_alias(provenance):
+    provenance.versions[SUCCESSOR]['env'] = None
+    with pytest.raises(ValueError, match='binding alias'):
+        proof.source_settings(provenance.versions[SUCCESSOR])
+
+
+@pytest.mark.parametrize('alias_limit', [True, 1.0])
+def test_binding_alias_comparison_preserves_json_scalar_types(provenance, alias_limit):
+    actual = provenance.versions[SUCCESSOR]
+    actual['bindings'].append({'name': 'RATE', 'type': 'ratelimit', 'namespace_id': '123',
+                               'simple': {'limit': 1, 'period': 60}})
+    actual['env'] = {item['name']: {key: copy.deepcopy(value) for key, value in item.items() if key != 'name'}
+                     for item in actual['bindings']}
+    actual['env']['RATE']['simple']['limit'] = alias_limit
+    with pytest.raises(ValueError, match='binding alias'):
+        proof.source_settings(actual)
 
 
 def test_binding_projection_cannot_discard_unknown_runtime_fields(provenance):
