@@ -84,7 +84,8 @@ def test_https_keeps_all_seven_real_sqlite_operations_and_before_after_identity(
     assert all(set(payload) == {'operation', 'arguments'} for payload in payloads)
     assert list(fixture.connection.iterdump()) == before
     assert all(event[1].lstrip().startswith('SELECT') for event in events if event[0] == 'sqlite')
-    assert sum(event[0] == 'version' for event in events) >= 2 * len(payloads)
+    subject_reads = sum(payload['operation'].startswith('review-') for payload in payloads)
+    assert sum(event[0] == 'version' for event in events) >= 2 * (len(payloads) - subject_reads) + 2
     for handlers in https.state.handlers:
         assert any(isinstance(handler, NoRedirect) for handler in handlers)
         assert next(handler.proxies for handler in handlers if isinstance(handler, urllib.request.ProxyHandler)) == {}

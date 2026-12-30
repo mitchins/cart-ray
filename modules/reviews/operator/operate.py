@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -1593,19 +1594,23 @@ class Installation(PostPurchaseOperator):
         return [(subject, "store" if store_subject is not None and subject == store_subject["subject_id"]
                  else "product", path, label) for subject, path, label in subjects]
 
+    def operator_read_batch(self):
+        return self.metadata_readback.batch() if self.metadata_readback is not None else nullcontext()
+
     def verify_existing_review_subjects(self):
         if not self.config["reviews_enabled"]:
             return
         store = self.config.get("store_key", "acorn-store")
-        for subject, kind, path, label in self.configured_review_subjects():
-            rows = self.read_operator_metadata("review-subject", {"subject_id": subject, "canonical_path": path})
-            names = self.read_operator_metadata("review-name", {"subject_id": subject})
-            counters = self.read_operator_metadata("review-counter", {"subject_id": subject})
-            if (rows != [{"store_key": store, "environment": "test", "subject_id": subject,
-                          "kind": kind, "canonical_path": path}]
-                    or names != [{"public_name": label}] or len(counters) != 1):
-                raise ValueError("existing review subject identity, kind, path, name or publication counter "
-                                 "is missing, ambiguous or changed; no automatic repair is performed")
+        with self.operator_read_batch():
+            for subject, kind, path, label in self.configured_review_subjects():
+                rows = self.read_operator_metadata("review-subject", {"subject_id": subject, "canonical_path": path})
+                names = self.read_operator_metadata("review-name", {"subject_id": subject})
+                counters = self.read_operator_metadata("review-counter", {"subject_id": subject})
+                if (rows != [{"store_key": store, "environment": "test", "subject_id": subject,
+                              "kind": kind, "canonical_path": path}]
+                        or names != [{"public_name": label}] or len(counters) != 1):
+                    raise ValueError("existing review subject identity, kind, path, name or publication counter "
+                                     "is missing, ambiguous or changed; no automatic repair is performed")
 
     def seed_subjects(self):
         if not self.config["reviews_enabled"]:
