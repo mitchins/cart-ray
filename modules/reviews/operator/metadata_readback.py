@@ -77,10 +77,17 @@ class MetadataReadback:
     def live_identity(self):
         self.check_scope()
         op = self.installation
+        deployment = op.state.get("deployment", {})
+        if deployment.get("metadata_source_publish_pending"):
+            raise ValueError("source publish outcome requires operator reconciliation before metadata readback")
         actual = op.api.version(op.name("source"))
         if not isinstance(actual, dict) or not isinstance(actual.get("id"), str) or not UUID.fullmatch(actual["id"]):
             raise ValueError("operator readback active source version is unavailable")
-        if actual["id"] != op.state.get("deployment", {}).get("versions", {}).get("source"):
+        expected = deployment.get("versions", {}).get("source")
+        if (expected is None and deployment.get("complete") is False
+                and op.state.get("phase") == "deploying"):
+            expected = deployment.get("metadata_predecessor_source")
+        if actual["id"] != expected:
             raise ValueError("operator readback source version differs from retained deployment")
         observed = {}
         for item in actual.get("resources", {}).get("bindings", []):
@@ -94,7 +101,8 @@ class MetadataReadback:
             raise ValueError("operator readback live database/version/auth binding differs")
         for name, expected in (("CARTRAY_ENVIRONMENT", "test"),
                                ("CARTRAY_INSTALLATION_ID", op.config["namespace"]),
-                               ("CARTRAY_MERCHANT_ID", op.config["store_key"])):
+                               ("CARTRAY_MERCHANT_ID", op.config["store_key"]),
+                               ("CARTRAY_SOURCE_API_PATH", op.config["source_api_path"])):
             if observed.get(name, {}).get("type") != "plain_text" or observed[name].get("text") != expected:
                 raise ValueError("operator readback live installation scope differs")
         if op.worker_visibility_errors("source"):

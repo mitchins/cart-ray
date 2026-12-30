@@ -139,7 +139,9 @@ def create_app(
         headers = {"Cache-Control": "no-store"}
         try:
             token = _required_env(request.env, "CARTRAY_POST_PURCHASE_TOKEN")
+            prefix = _required_env(request.env, "CARTRAY_SOURCE_API_PATH")
             if (_test_environment(request.env) != "test" or request.query_string or len(token) < 32
+                    or not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", prefix)
                     or getattr(request.env, "CARTRAY_POST_PURCHASE_MODE", None) not in ("disabled", "test")
                     or not hmac.compare_digest((_request_header(request, "authorization") or "").encode(),
                                                ("Bearer " + token).encode())):

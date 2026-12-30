@@ -31,7 +31,8 @@ def remote(tmp_path):
                              if not key.startswith('database:')}
     op.state['resources']['database:commerce'] = {'id': DB, 'name': op.name('commerce')}
     vault = op.vault()
-    op.config.update(source_mode='private', store_key='acorn-store', post_purchase_config='fixture')
+    op.config.update(source_mode='private', source_api_path='/api/commerce', store_key='acorn-store',
+                     post_purchase_config='fixture')
     op.post_purchase_actions = lambda: {}
     for field in op.post_purchase_vault_fields:
         vault[field] = TOKEN if field == 'post_purchase_token' else 'fixture'
@@ -56,7 +57,7 @@ def remote(tmp_path):
         {'name': 'CARTRAY_POST_PURCHASE_TOKEN', 'type': 'secret_text'},
         *[{'name': name, 'type': 'plain_text', 'text': value} for name, value in (
             ('CARTRAY_ENVIRONMENT', 'test'), ('CARTRAY_INSTALLATION_ID', op.config['namespace']),
-            ('CARTRAY_MERCHANT_ID', op.config['store_key']))],
+            ('CARTRAY_MERCHANT_ID', op.config['store_key']), ('CARTRAY_SOURCE_API_PATH', '/api/commerce'))],
     ]}}
     connection = cloud.databases[DB][1]
     database = MockD1Database()
@@ -67,6 +68,7 @@ def remote(tmp_path):
     env = {'DB': database, 'CF_VERSION_METADATA': SimpleNamespace(id=VERSION),
            'CARTRAY_ENVIRONMENT': 'test', 'CARTRAY_POST_PURCHASE_MODE': 'disabled',
            'CARTRAY_POST_PURCHASE_TOKEN': TOKEN, 'CARTRAY_MERCHANT_ID': op.config['store_key'],
+           'CARTRAY_SOURCE_API_PATH': '/api/commerce',
            'CARTRAY_INSTALLATION_ID': op.config['namespace']}
     client = TestClient(create_app(), env=env)
     events = []
@@ -173,7 +175,8 @@ def test_endpoint_rejects_sql_or_other_scope_without_a_query(remote, payload):
     assert not any(event[0] == 'sqlite' for event in remote.events)
 
 
-@pytest.mark.parametrize('change', ['token', 'environment', 'missing-token', 'version', 'duplicate-json', 'large'])
+@pytest.mark.parametrize('change', ['token', 'environment', 'missing-token', 'version', 'duplicate-json', 'large',
+                                  'public-source'])
 def test_endpoint_auth_framing_and_environment_fail_closed(remote, change):
     headers, raw = {}, None
     if change == 'token':
@@ -186,6 +189,8 @@ def test_endpoint_auth_framing_and_environment_fail_closed(remote, change):
         remote.env['CF_VERSION_METADATA'].id = ''
     elif change == 'duplicate-json':
         raw = '{"operation":"migration-namespaces","operation":"post-purchase-fence","arguments":{}}'
+    elif change == 'public-source':
+        remote.env['CARTRAY_SOURCE_API_PATH'] = ''
     else:
         raw = ' ' * 4097
     status, _, _ = remote.send({'operation': 'migration-namespaces', 'arguments': {}}, headers, raw)
@@ -268,4 +273,68 @@ def test_suppression_guard_compares_real_registry_to_vault_derived_check(remote)
 def test_metadata_only_unsupported_operation_rejects_before_any_action(remote, method):
     with pytest.raises(ValueError, match='metadata'):
         getattr(remote.op, method)()
+    assert remote.events == []
+
+
+def stage_release(remote, monkeypatch):
+    op = remote.op
+    op.state['deployment'].update(commit='a' * 40, release_id='prior', complete=True)
+    op.state['build'] = 'next'
+    op.state['pages_subdomain'] = 'shop.example.test'
+    build = {'commit': 'b' * 40, 'release_id': 'next', 'schema': op.state['migration_ledgers'],
+             'merchant_config_sha256': op.merchant_config_hash()}
+    operations.atomic_json(op.directory / 'releases/next/build.json', build)
+    # These fixture boundaries concern retained artifacts/provider handoff, not
+    # the real schema, suppression, subject or live control-plane identity guards.
+    for name in ('ensure_pages_subdomain', 'check_post_purchase_release', 'check_post_purchase_handoff',
+                 'provider_ready', 'check_current_post_purchase_off'):
+        monkeypatch.setattr(op, name, lambda *args: None)
+    monkeypatch.setattr(op, 'artifact_modules', lambda *args: [])
+    monkeypatch.setattr(op, 'set_worker_visibility', lambda *args: remote.events.append(('visibility', args)))
+
+
+def test_interrupted_deployment_retains_proven_predecessor(remote, monkeypatch):
+    stage_release(remote, monkeypatch)
+
+    def interrupted(*args):
+        raise operations.CloudError('interrupted before replacement source')
+
+    monkeypatch.setattr(remote.op, 'upload_worker', interrupted)
+    with pytest.raises(operations.CloudError, match='interrupted'):
+        remote.op.deploy(verify_existing_review_subjects=True)
+    progress = remote.op.state['deployment']
+    assert progress['versions'] == {} and progress['metadata_predecessor_source'] == VERSION
+    assert progress['complete'] is False and remote.op.state['phase'] == 'deploying'
+    persisted = json.loads(remote.op.state_path.read_text())
+    assert persisted['deployment']['metadata_predecessor_source'] == VERSION
+    remote.op.verify_existing_review_subjects()
+
+
+@pytest.mark.parametrize('published', [False, True])
+def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(remote, monkeypatch, published):
+    stage_release(remote, monkeypatch)
+    target = '33333333-3333-4333-8333-333333333333'
+    monkeypatch.setattr(remote.op, 'upload_worker', lambda *args: {'id': target})
+
+    def lost_ack(name, version):
+        remote.events.append(('publish', name, version))
+        if name == remote.op.name('source'):
+            if published:
+                remote.actual['id'] = version
+                remote.env['CF_VERSION_METADATA'].id = version
+            raise operations.CloudError('publish acknowledgement lost')
+
+    remote.op.api.publish = lost_ack
+    with pytest.raises(operations.CloudError, match='acknowledgement'):
+        remote.op.deploy(verify_existing_review_subjects=True)
+    progress = remote.op.state['deployment']
+    assert progress['metadata_source_publish_pending'] == target
+    assert 'source' not in progress['versions']
+    persisted = json.loads(remote.op.state_path.read_text())
+    assert persisted['deployment']['metadata_source_publish_pending'] == target
+    remote.events.clear()
+    with pytest.raises(ValueError, match='requires operator reconciliation'):
+        remote.op.deploy(verify_existing_review_subjects=True)
+    with pytest.raises(ValueError, match='requires operator reconciliation'):
+        remote.op.verify_existing_review_subjects()
     assert remote.events == []

@@ -246,6 +246,7 @@ class Default(WorkerEntrypoint):
                 DB=self.env.DB, CF_VERSION_METADATA=self.env.CF_VERSION_METADATA,
                 CARTRAY_ENVIRONMENT="test", CARTRAY_POST_PURCHASE_MODE="disabled",
                 CARTRAY_POST_PURCHASE_TOKEN="local-metadata-token-" * 3,
+                CARTRAY_SOURCE_API_PATH="/api/commerce",
                 CARTRAY_MERCHANT_ID="smoke-store", CARTRAY_INSTALLATION_ID="smoke-install",
             )
             return await create_app()(_request, metadata_env)

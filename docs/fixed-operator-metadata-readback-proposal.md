@@ -48,6 +48,10 @@ must continue rejecting this internal path. No new Worker, broker, queue,
 database, secret or public gateway is required. Existing authorized operator
 access must install and verify the endpoint before the limited publisher relies
 on it; there is no safe self-bootstrap using the old Worker.
+The handler also requires the existing non-root private-source API prefix;
+supported public-source configurations have no such prefix and are rejected
+before a query even with a valid token. Live control-plane private visibility
+is independently enforced by the transport.
 
 The explicit native method is used instead of overriding `api.query`:
 
@@ -119,6 +123,14 @@ verify-existing mode. The limited publisher cannot bootstrap from an old source
 version missing the endpoint. The endpoint reuses `CARTRAY_POST_PURCHASE_TOKEN`;
 no separate token or environment-variable permission is introduced. Missing or
 invalid existing authentication fails closed before a database read.
+
+During a replacement deployment the already verified source predecessor is
+retained explicitly while the new version map is incomplete. Only that exact
+predecessor remains eligible until the source replacement is recorded. Before
+publishing a replacement source, the native operator durably records its target
+version as pending. A lost publish acknowledgment holds both deployment and
+metadata reads for operator reconciliation, whether or not the target became
+active. It never implicitly trusts an unknown version or repeats that publish.
 
 ## Qualification Before Any Hosted Use
 

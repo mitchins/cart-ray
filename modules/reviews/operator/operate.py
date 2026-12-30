@@ -1468,6 +1468,8 @@ class Installation(PostPurchaseOperator):
         return self.api.upload(self.name(role), self.artifact_modules(role, build), metadata)
 
     def deploy(self, *, verify_existing_review_subjects=False):
+        if self.state.get("deployment", {}).get("metadata_source_publish_pending"):
+            raise ValueError("source publish outcome requires operator reconciliation before deployment")
         if self.metadata_readback is not None and not verify_existing_review_subjects:
             raise ValueError("Worker metadata deployment requires --verify-existing-review-subjects")
         if verify_existing_review_subjects:
@@ -1505,7 +1507,10 @@ class Installation(PostPurchaseOperator):
         if progress.get("release_id", progress["commit"]) != release_id:
             if not progress.get("complete"):
                 raise ValueError("finish or roll back the interrupted deployment before another release")
+            predecessor = progress.get("versions", {}).get("source")
             progress = {"commit": build["commit"], "release_id": release_id, "versions": {}, "complete": False}
+            if self.metadata_readback is not None:
+                progress["metadata_predecessor_source"] = predecessor
             self.state["deployment"] = progress
         progress["catalogue_config"] = build.get("catalogue_config")
         progress["store_review_subject"] = build.get("store_review_subject")
@@ -1530,8 +1535,13 @@ class Installation(PostPurchaseOperator):
             if not node.get("public", False):
                 self.set_worker_visibility(role, False)
             result = self.upload_worker(role, node, build)
+            if self.metadata_readback is not None and role == "source":
+                progress["metadata_source_publish_pending"] = result["id"]
+                self.save()
             self.api.publish(self.name(role), result["id"])
             progress["versions"][role] = result["id"]
+            if self.metadata_readback is not None and role == "source":
+                progress.pop("metadata_source_publish_pending")
             self.save()
             self.set_worker_visibility(role, node.get("public", False))
         self.api.request(f"workers/scripts/{self.name('source')}/schedules", "PUT",
