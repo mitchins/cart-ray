@@ -122,9 +122,12 @@ class MetadataReadback:
                                ("CARTRAY_SOURCE_API_PATH", op.config["source_api_path"])):
             if observed.get(name, {}).get("type") != "plain_text" or observed[name].get("text") != expected:
                 raise ValueError("operator readback live installation scope differs")
-        if op.worker_visibility_errors("source"):
-            raise ValueError("operator readback source must remain private")
+        self.private_visibility()
         return actual["id"]
+
+    def private_visibility(self):
+        if self.installation.worker_visibility_errors("source"):
+            raise ValueError("operator readback source must remain private")
 
     def assert_resource(self, resource):
         if resource != {"id": self.identity["database"]["uuid"], "name": self.identity["database"]["name"]}:
@@ -136,6 +139,8 @@ class MetadataReadback:
         statement(operation, arguments, merchant=op.config["store_key"], installation=op.config["namespace"])
         self.check_scope()
         version = self._batch_version if self._batch_version is not None else self.live_identity()
+        if self._batch_version is not None:
+            self.private_visibility()
         payload = {"operation": operation, "arguments": arguments}
         token = op.vault()["post_purchase_token"]
         if self.readback_origin is None:
@@ -150,6 +155,9 @@ class MetadataReadback:
                 or result["installation_id"] != op.config["namespace"]):
             raise ValueError("operator metadata response identity differs")
         rows = validate_rows(result["rows"], operation)
-        if self._batch_version is None and self.live_identity() != version:
-            raise ValueError("operator readback source changed during observation")
+        if self._batch_version is None:
+            if self.live_identity() != version:
+                raise ValueError("operator readback source changed during observation")
+        else:
+            self.private_visibility()
         return rows
