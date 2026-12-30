@@ -69,6 +69,7 @@ def read_https(origin, payload, token):
         'Content-Length': str(len(body)),
         'Accept': 'application/json', 'Accept-Encoding': 'identity',
         'Cache-Control': 'no-store',
+        'User-Agent': 'CartRay-Operator/1.0',
     })
     # Never route credentials through ambient proxies or follow redirects.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())

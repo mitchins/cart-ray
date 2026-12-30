@@ -39,6 +39,8 @@ source-context fields, proof semantics, DB scope and live provenance stay intact
 - JSON body exactly `{"operation": existing_name, "arguments": existing_arguments}`.
 - Authorization is Bearer plus the existing protected `post_purchase_token`.
   No new secret, token scope, frontend credential or browser-origin header.
+- Fixed descriptive `User-Agent: CartRay-Operator/1.0`; no caller/environment
+  override and no gateway/WAF policy change.
 - UTF-8 JSON request at most 4096 bytes; Bearer value 32-512 printable non-space
   ASCII characters, consistent with the EP gateway and existing token.
 - Default verified HTTPS/TLS, redirects refused by the existing `NoRedirect`
