@@ -318,7 +318,11 @@ def validate_config(config):
 
 class Installation(PostPurchaseOperator):
     def __init__(self, directory, credentials=None, api=None, *, credential_provider=None,
-                 operator_identity_evidence=None, operator_identity_sha256=None, operator_source_context=None):
+                 operator_identity_evidence=None, operator_identity_sha256=None, operator_source_context=None,
+                 operator_readback_origin=None):
+        if operator_readback_origin is not None and (
+                operator_identity_evidence is None or operator_identity_sha256 is None):
+            raise ValueError('HTTPS operator readback requires independent identity evidence and trusted digest')
         self.directory = Path(directory).resolve()
         self.state_path = self.directory / "inventory.json"
         self.vault_path = self.directory / "secrets.json"
@@ -392,7 +396,7 @@ class Installation(PostPurchaseOperator):
                 raise ValueError("operator identity evidence and trusted digest are both required")
             from metadata_readback import MetadataReadback
             self.metadata_readback = MetadataReadback(self, operator_identity_evidence, operator_identity_sha256,
-                                                      operator_source_context)
+                                                      operator_source_context, operator_readback_origin)
         elif operator_source_context is not None:
             raise ValueError("source provenance requires independent database identity evidence")
 
