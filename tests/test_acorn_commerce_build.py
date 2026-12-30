@@ -324,6 +324,24 @@ def test_locked_wheel_integrity_and_vendor_parity(tmp_path, monkeypatch):
     (tmp_path / "pylock.toml").write_text("\n".join(pylock))
     monkeypatch.setattr(build.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(wheels[url]))
     assert build.verify_vendor(tmp_path, lock) == {name: "1.0" for name in build.PACKAGES}
+    wheelhouse = tmp_path / 'wheelhouse'
+    wheelhouse.mkdir()
+    for raw in wheels.values():
+        (wheelhouse / (hashlib.sha256(raw).hexdigest() + '.whl')).write_bytes(raw)
+    with monkeypatch.context() as offline:
+        offline.setattr(build.urllib.request, 'urlopen', lambda *_args, **_kwargs: pytest.fail('offline network'))
+        assert build.verify_vendor(tmp_path, lock, wheelhouse=wheelhouse) == {name: '1.0' for name in build.PACKAGES}
+        wheel = next(wheelhouse.iterdir())
+        original = wheel.read_bytes()
+        wheel.write_bytes(b'tampered')
+        with pytest.raises(RuntimeError, match='locked wheel hash mismatch'):
+            build.verify_vendor(tmp_path, lock, wheelhouse=wheelhouse)
+        wheel.unlink()
+        wheel.symlink_to(tmp_path / 'missing')
+        with pytest.raises(ValueError, match='locked offline wheel'):
+            build.verify_vendor(tmp_path, lock, wheelhouse=wheelhouse)
+        wheel.unlink()
+        wheel.write_bytes(original)
     assert (vendor / "kinglet-1.0.dist-info/RECORD").read_bytes() == b"original wheel metadata\n"
     assert (bundle / "kinglet-1.0.dist-info/RECORD").read_bytes() == b"original wheel metadata\n"
     native_source = tmp_path / 'modules/reviews/src/cartray_reviews'

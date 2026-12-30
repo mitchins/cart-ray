@@ -225,6 +225,8 @@ class PostPurchaseOperator:
         if current != target:
             staged = self.api.request(f"workers/scripts/{self.name(role)}/versions/{target}")
             self.check_post_purchase_version(role, mode, staged, target, allow_legacy_admission=legacy)
+            if role == 'source' and self.metadata_readback is not None:
+                self.metadata_readback.source_provenance.verify(target, mode=mode)
         private = role == 'post-purchase' or self.config.get('source_mode','public')=='private'
         self.set_worker_visibility(role, not private)
         if current != target:
