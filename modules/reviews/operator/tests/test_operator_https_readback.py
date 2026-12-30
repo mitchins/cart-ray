@@ -53,6 +53,7 @@ def https(remote, monkeypatch):  # noqa: F811 -- imported real SQLite/Worker fix
         assert request.get_header('Content-length') == str(len(request.data))
         assert request.get_header('Accept-encoding') == 'identity'
         assert request.get_header('Cache-control') == 'no-store'
+        assert request.get_header('User-agent') == 'CartRay-Operator/1.0'
         assert timeout == transport.TIMEOUT_SECONDS
         payload = json.loads(request.data)
         headers = {} if state.authorization is None else {'authorization': state.authorization}
