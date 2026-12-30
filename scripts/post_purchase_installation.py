@@ -24,19 +24,8 @@ sys.path.insert(0, str(ROOT / "modules/reviews/operator"))
 from cloud import API, CloudError  # noqa: E402
 from operate import Installation, read_private  # noqa: E402
 
-STATUS_SQL = """SELECT
- (SELECT COUNT(*) FROM post_purchase_installation) AS installation_count,
- (SELECT merchant_id FROM post_purchase_installation WHERE singleton=1) AS installation_merchant,
- (SELECT environment FROM post_purchase_installation WHERE singleton=1) AS installation_environment,
- (SELECT COUNT(*) FROM post_purchase_checkpoint) AS checkpoint_count,
- (SELECT merchant_id FROM post_purchase_checkpoint WHERE singleton=1) AS checkpoint_merchant,
- (SELECT environment FROM post_purchase_checkpoint WHERE singleton=1) AS checkpoint_environment,
- (SELECT activation_watermark FROM post_purchase_checkpoint WHERE singleton=1) AS activation_watermark,
- (SELECT last_outbox_id FROM post_purchase_checkpoint WHERE singleton=1) AS last_outbox_id,
- (SELECT COALESCE(MAX(id),0) FROM outbox) AS current_outbox_id,
- (SELECT COUNT(*) FROM post_purchase_executions) AS execution_count,
- (SELECT COUNT(*) FROM post_purchase_executions
-  WHERE merchant_id IS NOT ?1 OR environment IS NOT 'test') AS foreign_execution_count"""
+from cartray.operator_metadata import FENCE_STATUS_SQL as STATUS_SQL  # noqa: E402
+from cartray.operator_metadata import classify_fence as classify  # noqa: E402
 
 # The D1 SQL-file import rolls back the sequence if this assertion or either insert fails.
 # The SQL-time guard closes the read/dry-run-to-write race, including half-pairs.
@@ -75,22 +64,6 @@ def statements(merchant, apply=False):
         raise ValueError("invalid merchant identity")
     writes = [{"sql": sql, "params": [merchant]} for sql in FENCE_WRITES]
     return (writes if apply else []) + [{"sql": STATUS_SQL, "params": [merchant]}]
-
-
-def classify(status, merchant):
-    if status["installation_count"] == status["checkpoint_count"] == status["execution_count"] == 0:
-        return "uninitialised"
-    if (status["installation_count"] == 1 and status["checkpoint_count"] == status["execution_count"] == 0
-            and status["installation_merchant"] == merchant and status["installation_environment"] == "test"):
-        return "uninitialised"
-    if (status["installation_count"] == status["checkpoint_count"] == 1
-            and status["foreign_execution_count"] == 0
-            and status["installation_merchant"] == status["checkpoint_merchant"] == merchant
-            and status["installation_environment"] == status["checkpoint_environment"] == "test"
-            and type(status["activation_watermark"]) is int and type(status["last_outbox_id"]) is int
-            and 0 <= status["activation_watermark"] <= status["last_outbox_id"] <= status["current_outbox_id"]):
-        return "retained"
-    raise ValueError("post-purchase installation scope/checkpoint mismatch; no repair or rewind permitted")
 
 
 def validate_backend(installation, api):

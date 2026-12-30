@@ -241,6 +241,15 @@ class Default(WorkerEntrypoint):
         return env
 
     async def fetch(self, _request):
+        if str(_request.url).split("?", 1)[0].endswith("/internal/operator-readback"):
+            metadata_env = SimpleNamespace(
+                DB=self.env.DB, CF_VERSION_METADATA=self.env.CF_VERSION_METADATA,
+                CARTRAY_ENVIRONMENT="test", CARTRAY_POST_PURCHASE_MODE="disabled",
+                CARTRAY_POST_PURCHASE_TOKEN="local-metadata-token-" * 3,
+                CARTRAY_SOURCE_API_PATH="/api/commerce",
+                CARTRAY_MERCHANT_ID="smoke-store", CARTRAY_INSTALLATION_ID="smoke-install",
+            )
+            return await create_app()(_request, metadata_env)
         if "/order-access" in str(_request.url):
             headers = {"cf-connecting-ip": "192.0.2.1"}
             options = {"method": _request.method, "headers": headers}
