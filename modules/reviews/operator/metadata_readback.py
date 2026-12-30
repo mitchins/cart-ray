@@ -7,6 +7,8 @@ import re
 import stat
 from pathlib import Path
 
+from operator_https_readback import read_https, validate_origin
+
 from cartray.operator_metadata import statement, validate_rows
 from cartray.source_provenance import SourceProvenance
 
@@ -60,8 +62,9 @@ def load_identity(path, expected_sha256):
 
 
 class MetadataReadback:
-    def __init__(self, installation, path, expected_sha256, source_context=None):
+    def __init__(self, installation, path, expected_sha256, source_context=None, readback_origin=None):
         self.installation = installation
+        self.readback_origin = validate_origin(readback_origin) if readback_origin is not None else None
         self.identity = load_identity(path, expected_sha256)
         self.check_scope()
         self.source_provenance = SourceProvenance(installation.api, self.identity, source_context)
@@ -72,6 +75,7 @@ class MetadataReadback:
                 or identity["account_id"] != op.config["account_id"]
                 or identity["source_worker"] != op.name("source")
                 or identity["database"] != {"uuid": op.db("commerce"), "name": op.name("commerce")}
+                or (self.readback_origin is not None and op.config.get('storefront_origin') != self.readback_origin)
                 or op.config.get("source_mode", "public") != "private" or not op.has_post_purchase
                 or not op.config["reviews_enabled"] or not op.consolidated):
             raise ValueError("operator readback requires the independently pinned private consolidated UAT scope")
@@ -115,8 +119,12 @@ class MetadataReadback:
         op = self.installation
         statement(operation, arguments, merchant=op.config["store_key"], installation=op.config["namespace"])
         version = self.live_identity()
-        result = op.private("SOURCE", PATH, {"operation": operation, "arguments": arguments},
-                            op.vault()["post_purchase_token"])
+        payload = {"operation": operation, "arguments": arguments}
+        token = op.vault()["post_purchase_token"]
+        if self.readback_origin is None:
+            result = op.private("SOURCE", PATH, payload, token)
+        else:
+            result = read_https(self.readback_origin, payload, token)
         if (not isinstance(result, dict)
                 or set(result) != {"format", "operation", "rows", "version_id", "store_key", "installation_id"}
                 or type(result["format"]) is not int or result["format"] != 1
