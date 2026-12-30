@@ -141,18 +141,18 @@ class MetadataReadback:
         self.live_identity()
 
     def read(self, operation, arguments):
+        previous_boundary = self._batch_visibility_at
+        if self._batch_version is not None:
+            self._batch_visibility_at = None
         op = self.installation
         statement(operation, arguments, merchant=op.config["store_key"], installation=op.config["namespace"])
         self.check_scope()
         version = self._batch_version if self._batch_version is not None else self.live_identity()
         payload = {"operation": operation, "arguments": arguments}
         token = op.vault()["post_purchase_token"]
-        if self._batch_version is not None and (self._batch_visibility_at is None
-                or not 0 <= monotonic() - self._batch_visibility_at <= self.BOUNDARY_MAX_AGE):
+        if self._batch_version is not None and (previous_boundary is None
+                or not 0 <= monotonic() - previous_boundary <= self.BOUNDARY_MAX_AGE):
             self.private_visibility()
-            self._batch_visibility_at = monotonic()
-        if self._batch_version is not None:
-            self._batch_visibility_at = None
         if self.readback_origin is None:
             result = op.private("SOURCE", PATH, payload, token)
         else:

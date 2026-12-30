@@ -329,6 +329,32 @@ def test_vault_delay_cannot_dispatch_using_an_expired_boundary(batch_remote, mon
     assert remote.op.metadata_readback._batch_visibility_at is None
 
 
+@pytest.mark.parametrize('failure', ['statement', 'scope', 'vault'])
+def test_caught_early_failure_cannot_reuse_the_previous_visibility_boundary(batch_remote, monkeypatch, failure):
+    remote = batch_remote
+    monkeypatch.setattr('metadata_readback.monotonic', lambda: 100.0)
+    with pytest.raises(ValueError, match='remain private'):
+        with remote.op.metadata_readback.batch():
+            with monkeypatch.context() as faults:
+                operation = 'migration-namespaces'
+                if failure == 'statement':
+                    operation = 'raw-sql'
+                elif failure == 'scope':
+                    faults.setitem(remote.op.config, 'account_id', 'other-account')
+                else:
+                    def unavailable():
+                        raise RuntimeError('vault unavailable')
+                    faults.setattr(remote.op, 'vault', unavailable)
+                with pytest.raises((ValueError, RuntimeError)):
+                    remote.op.read_operator_metadata(operation)
+            assert remote.op.metadata_readback._batch_visibility_at is None
+            monkeypatch.setattr(remote.op, 'worker_visibility_errors', lambda _role: ['source is public'])
+            remote.op.read_operator_metadata('migration-namespaces')
+    assert not [event for event in remote.events if event[0] == 'private']
+    assert remote.op.metadata_readback._batch_version is None
+    assert remote.op.metadata_readback._batch_visibility_at is None
+
+
 def test_batch_body_and_end_failures_are_both_preserved(remote):
     body_error = RuntimeError('body failed')
     with pytest.raises(ValueError, match='remain private') as error:
