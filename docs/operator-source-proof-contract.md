@@ -23,6 +23,9 @@ scripts/build_operator_source_proof.py
 Output must not exist. The script reuses the actual isolated Acorn builder twice,
 with no remote API or attestation call. It requires schema15, exact native Git
 HEAD, clean tracked source, exact full-package fingerprints and lock digest.
+The selected lock must be the canonical, unlinked `preflight-lock.json` beside
+the protected profile (the existing renderer uses `/inputs`); reads are bounded
+to 128 KiB. Traversal, alternate siblings and links fail before the builder runs.
 Dependencies: Node24.20.0, uv, native locked Wrangler4.127.1/esbuild0.28.1,
 offline uv/npm caches copied to private scratch, and wheelhouse files named
 `<uv.lock-wheel-sha256>.whl`. No `UV_PROJECT_ENVIRONMENT`, inherited virtualenv,

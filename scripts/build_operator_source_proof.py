@@ -39,6 +39,15 @@ def read_json(path, limit=2 * 1024 * 1024):
     return json.loads(read_bytes(path, limit), object_pairs_hook=unique_keys)
 
 
+def sealed_lock(profile, selected):
+    root = profile.parent.resolve(strict=True)
+    path = selected.resolve(strict=True)
+    if (not path.is_relative_to(root) or path != root / 'preflight-lock.json'
+            or selected.is_symlink() or selected.absolute() != path):
+        raise ValueError('preflight lock must be the unlinked sealed profile sibling')
+    return path, read_bytes(path, 131072)
+
+
 def package_digest(commerce):
     if commerce.name != 'commerce' or commerce.is_symlink() or not commerce.is_dir():
         raise ValueError('expected a sealed package commerce directory')
@@ -125,8 +134,8 @@ def build_proof(args):
     if head != context['native_source'] or len(list((root / 'migrations').glob('*.sql'))) != 15:
         raise ValueError('source proof requires the pinned schema15 native checkout')
     subprocess.run([*git, 'diff', '--quiet', 'HEAD'], cwd=root, check=True)
-    if (args.preflight_lock.is_symlink() or not args.preflight_lock.is_file()
-            or digest(args.preflight_lock.read_bytes()) != context['catalogue_lock_sha256']):
+    lock_path, lock_bytes = sealed_lock(args.profile, args.preflight_lock)
+    if digest(lock_bytes) != context['catalogue_lock_sha256']:
         raise ValueError('source proof lock differs')
     context = {**context, 'profile_sha256': args.profile_sha256}
     from cartray.source_provenance import validate_context
@@ -153,7 +162,7 @@ def build_proof(args):
             config = Path(tmp) / 'source.toml'
             config.write_text(profile['wrangler_config'])
             subprocess.run([sys.executable, str(root / 'scripts/build_acorn_commerce.py'),
-                            '--preflight-lock', str(args.preflight_lock.resolve()),
+                            '--preflight-lock', str(lock_path),
                             '--merchant-input', str(commerce.resolve()), '--wrangler-config', str(config),
                             '--output', str(output.resolve()), '--offline',
                             '--locked-wheelhouse', str(args.locked_wheelhouse.resolve(strict=True))],
