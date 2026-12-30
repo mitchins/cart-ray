@@ -107,6 +107,50 @@ def test_successor_deployment_accepts_only_the_exact_successor_variant(provenanc
         provenance.verifier.verify(SUCCESSOR, mode='test', successor=True)
 
 
+@pytest.mark.parametrize('field,value', [
+    ('limits', {'cpu_ms': 1, 'subrequests': 0}),
+    ('placement', {'mode': 'smart'}),
+    ('cache_options', {'enabled': True}),
+    ('containers', [{'class_name': 'Unexpected'}]),
+    ('exports', {'default': {'cache': {'enabled': True}, 'type': 'worker'}}),
+    ('usage_model', 'unbound'),
+    ('package_dependencies', [{'name': 'unapproved', 'installedVersion': '1.0'}]),
+    ('future_execution_setting', False),
+])
+@pytest.mark.parametrize('successor', [False, True])
+def test_unrepresented_execution_fields_reject_for_successor_and_predecessor_clone(
+        provenance, field, value, successor):
+    if not successor:
+        provenance.versions[SUCCESSOR] = version(SUCCESSOR, b'accepted older code', 'disabled')
+    provenance.versions[SUCCESSOR][field] = value
+    with pytest.raises(ValueError, match='unsupported source execution'):
+        provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=successor)
+
+
+def test_observational_metadata_and_matching_binding_alias_do_not_change_settings(provenance):
+    actual = provenance.versions[SUCCESSOR]
+    expected = proof.settings_digest(actual)
+    actual.update(number=3, created_on='2026-12-30T00:00:00Z', author_id='operator', author_email='a@example.test',
+                  source='wrangler', startup_time_ms=10, annotations={'workers/tag': 'approved'}, urls=[])
+    actual['env'] = {item['name']: {key: value for key, value in item.items() if key != 'name'}
+                     for item in actual['bindings']}
+    assert proof.settings_digest(actual) == expected
+    provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+
+
+def test_provider_binding_alias_cannot_hide_different_configuration(provenance):
+    actual = provenance.versions[SUCCESSOR]
+    actual['env'] = {'DB': {'type': 'd1', 'database_id': BOOTSTRAP}}
+    with pytest.raises(ValueError, match='binding alias'):
+        provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+
+
+def test_binding_projection_cannot_discard_unknown_runtime_fields(provenance):
+    provenance.versions[SUCCESSOR]['bindings'][0]['future_runtime_target'] = 'different'
+    with pytest.raises(ValueError, match='unsupported source binding fields'):
+        provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+
+
 @pytest.mark.parametrize('mutation', ['code', 'type', 'duplicate', 'extra-binding', 'db', 'mode',
                                      'entrypoint', 'flags'])
 def test_unapproved_provider_bytes_or_configuration_are_rejected(provenance, mutation):

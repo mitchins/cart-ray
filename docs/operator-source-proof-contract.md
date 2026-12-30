@@ -31,6 +31,13 @@ offline uv/npm caches copied to private scratch, and wheelhouse files named
 `<uv.lock-wheel-sha256>.whl`. No `UV_PROJECT_ENVIRONMENT`, inherited virtualenv,
 credentials or provider-fetched executable code. Both builds force offline mode.
 
+This producer is the EP131 summary-only correction path, not a general commercial
+catalogue migration mechanism. Both packages must compile against the SAME
+independently approved raw lock, catalogue version and lookup-key set. Commercial
+changes needing a different lock/version/key set deliberately fail the existing
+compiler's preflight checks. They require a separately qualified release workflow;
+this path does not introduce a second lock or relax the compiler.
+
 Profile exact keys:
 
 ```json
@@ -83,6 +90,13 @@ over `{main_module, compatibility_date, compatibility_flags, bindings}`. Flags
 and normalized bindings are sorted, duplicates/unsupported semantic fields
 rejected. Secret bindings include NAMES/types only; no secret contents. The
 only OFF/TEST difference is `CARTRAY_POST_PURCHASE_MODE`.
+Provider response fields are closed: only represented settings, module content,
+explicit observational version metadata and empty unsupported execution fields
+are accepted. Nonempty limits, placement, cache settings, exports, containers,
+usage model, dependency metadata or other unsupported semantics fail closed;
+unknown fields fail even if false/empty. The provider's derived `env` alias is
+accepted only when it exactly matches the raw `bindings` entries without names.
+No provider-selected execution limit is silently treated as an approved default.
 
 The existing root renderer validates all context/profile/native pins and the
 actual sealed package fingerprints, bounds/schema, then exclusively and
