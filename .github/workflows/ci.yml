@@ -107,6 +107,14 @@ jobs:
           for attempt in $(seq 1 30); do
             if curl --fail --silent --show-error http://127.0.0.1:8797/; then
               test "$(curl --fail --silent --show-error 'http://127.0.0.1:8797/?download=1')" = 'workerd private file'
+              curl --fail --silent --show-error http://127.0.0.1:8797/internal/operator-readback \
+                -H 'Authorization: Bearer local-metadata-token-local-metadata-token-local-metadata-token-' \
+                -H 'Content-Type: application/json' \
+                --data '{"operation":"post-purchase-fence","arguments":{}}' \
+                | python3 -c "import json,sys,uuid; r=json.load(sys.stdin); assert r['format']==1 and len(r['rows'])==1 and 'activation_watermark' in r['rows'][0]; uuid.UUID(r['version_id'])"
+              test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+                http://127.0.0.1:8797/internal/operator-readback -H 'Content-Type: application/json' \
+                --data '{"operation":"post-purchase-fence","arguments":{}}')" = '404'
               exit 0
             fi
             sleep 1

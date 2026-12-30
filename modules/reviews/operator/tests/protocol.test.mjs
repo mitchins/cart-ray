@@ -17,3 +17,11 @@ test('private reads carry no body and caller cannot choose an arbitrary host or 
  assert.equal(read.init.headers.get('content-length'),null);
  for(const input of [{service:'OTHER',path:'/'},{service:'REVIEWS',path:'//attacker.test'},{service:'REVIEWS',path:'https://attacker.test'},{service:'REVIEWS',path:'/',method:'DELETE'}])assert.throws(()=>privateRequest(input));
 });
+test('source service is restricted to the fixed metadata POST',()=>{
+ const input={service:'SOURCE',path:'/internal/operator-readback',method:'POST',body:{operation:'migration-namespaces',arguments:{}}};
+ const result=privateRequest(input);
+ assert.equal(result.url,'https://operator.internal/internal/operator-readback');
+ assert.equal(result.init.method,'POST');
+ for(const changed of [{method:'GET'},{path:'/checkout'},{path:'/internal/operator-readback?sql=SELECT'}])
+  assert.throws(()=>privateRequest({...input,...changed}));
+});

@@ -317,7 +317,8 @@ def validate_config(config):
 
 
 class Installation(PostPurchaseOperator):
-    def __init__(self, directory, credentials=None, api=None, *, credential_provider=None):
+    def __init__(self, directory, credentials=None, api=None, *, credential_provider=None,
+                 operator_identity_evidence=None, operator_identity_sha256=None):
         self.directory = Path(directory).resolve()
         self.state_path = self.directory / "inventory.json"
         self.vault_path = self.directory / "secrets.json"
@@ -385,6 +386,12 @@ class Installation(PostPurchaseOperator):
                 if not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[A-Za-z]{2,}", credentials[field]):
                     raise ValueError(f"invalid approved test mailbox field {field}")
         self.api = api or (API(self.config["account_id"], credentials["cloudflare_api_token"]) if credentials else None)
+        self.metadata_readback = None
+        if operator_identity_evidence is not None or operator_identity_sha256 is not None:
+            if operator_identity_evidence is None or operator_identity_sha256 is None:
+                raise ValueError("operator identity evidence and trusted digest are both required")
+            from metadata_readback import MetadataReadback
+            self.metadata_readback = MetadataReadback(self, operator_identity_evidence, operator_identity_sha256)
 
     @staticmethod
     def gel_inputs(manifest, assets, content_path):
@@ -604,9 +611,12 @@ class Installation(PostPurchaseOperator):
             if resource["name"] != self.name(role) and kind != "consumer":
                 raise ValueError(f"{key}: inventory resource name differs from namespace")
             if kind == "database":
-                actual = self.api.request("d1/database/" + resource["id"])
-                if actual["name"] != self.name(role):
-                    raise ValueError(f"{key}: remote database identity differs; no migration/deploy will run")
+                if self.metadata_readback is not None:
+                    self.metadata_readback.assert_resource(resource)
+                else:
+                    actual = self.api.request("d1/database/" + resource["id"])
+                    if actual["name"] != self.name(role):
+                        raise ValueError(f"{key}: remote database identity differs; no migration/deploy will run")
             elif kind == "queue":
                 actual = self.api.request("queues/" + resource["id"])
                 if actual["queue_name"] != self.name(role):
@@ -776,7 +786,7 @@ class Installation(PostPurchaseOperator):
 
     def private(self, service, path, body=None, token=None, method="POST"):
         bindings = self.directory / "operator-bindings.toml"
-        names = {"REVIEWS": "reviews"}
+        names = {"REVIEWS": "reviews", "SOURCE": "source"}
         lines = [
             f'name = "{self.name("operator-local")}"',
             f'account_id = "{self.config["account_id"]}"',
@@ -819,20 +829,26 @@ class Installation(PostPurchaseOperator):
         payload = json.loads([line for line in result.stdout.splitlines() if line.startswith("{")][-1])
         if payload["status"] >= 400:
             raise CloudError(f"private {service} {method} {path}: HTTP {payload['status']}")
-        return json.loads(payload["body"]) if payload["body"] else {}
+        return json.loads(payload["body"], object_pairs_hook=unique_config_keys) if payload["body"] else {}
+
+    def read_operator_metadata(self, operation, arguments=None):
+        from cartray.operator_metadata import statement, validate_rows
+
+        arguments = {} if arguments is None else arguments
+        sql, params = statement(operation, arguments, merchant=self.config.get("store_key", "acorn-store"),
+                                installation=self.config["namespace"])
+        if self.metadata_readback is not None:
+            return self.metadata_readback.read(operation, arguments)
+        return validate_rows(self.api.query(self.db("commerce"), sql, params), operation)
 
     def check_schema(self):
         self.assert_resources()
         chains = self.migrations()
-        namespaces = self.api.query(self.db("commerce"), "SELECT DISTINCT namespace FROM cartray_operator_migrations")
+        namespaces = self.read_operator_metadata("migration-namespaces")
         if {row["namespace"] for row in namespaces} != set(self.migrations()):
             raise ValueError("unknown or missing migration namespace")
         for role, expected in self.state.get("migration_ledgers", {}).items():
-            actual = self.api.query(
-                self.db(role),
-                "SELECT position,path,checksum FROM cartray_operator_migrations WHERE namespace=? ORDER BY position",
-                [role],
-            )
+            actual = self.read_operator_metadata("migration-ledger", {"namespace": role})
             if actual != expected:
                 raise ValueError(f"{role}: live migration ledger differs; no application rollback/deploy is permitted")
             if role not in chains or expected != self.source_migration_ledger(chains[role]):
@@ -1435,6 +1451,10 @@ class Installation(PostPurchaseOperator):
         return self.api.upload(self.name(role), self.artifact_modules(role, build), metadata)
 
     def deploy(self, *, verify_existing_review_subjects=False):
+        if self.state.get("deployment", {}).get("metadata_source_publish_pending"):
+            raise ValueError("source publish outcome requires operator reconciliation before deployment")
+        if self.metadata_readback is not None and not verify_existing_review_subjects:
+            raise ValueError("Worker metadata deployment requires --verify-existing-review-subjects")
         if verify_existing_review_subjects:
             self.verify_existing_review_subjects()
         if self.state.get("post_purchase_provider_migration", {}).get("status") == "staging":
@@ -1470,7 +1490,10 @@ class Installation(PostPurchaseOperator):
         if progress.get("release_id", progress["commit"]) != release_id:
             if not progress.get("complete"):
                 raise ValueError("finish or roll back the interrupted deployment before another release")
+            predecessor = progress.get("versions", {}).get("source")
             progress = {"commit": build["commit"], "release_id": release_id, "versions": {}, "complete": False}
+            if self.metadata_readback is not None:
+                progress["metadata_predecessor_source"] = predecessor
             self.state["deployment"] = progress
         progress["catalogue_config"] = build.get("catalogue_config")
         progress["store_review_subject"] = build.get("store_review_subject")
@@ -1495,8 +1518,13 @@ class Installation(PostPurchaseOperator):
             if not node.get("public", False):
                 self.set_worker_visibility(role, False)
             result = self.upload_worker(role, node, build)
+            if self.metadata_readback is not None and role == "source":
+                progress["metadata_source_publish_pending"] = result["id"]
+                self.save()
             self.api.publish(self.name(role), result["id"])
             progress["versions"][role] = result["id"]
+            if self.metadata_readback is not None and role == "source":
+                progress.pop("metadata_source_publish_pending")
             self.save()
             self.set_worker_visibility(role, node.get("public", False))
         self.api.request(f"workers/scripts/{self.name('source')}/schedules", "PUT",
@@ -1545,23 +1573,9 @@ class Installation(PostPurchaseOperator):
             return
         store = self.config.get("store_key", "acorn-store")
         for subject, kind, path, label in self.configured_review_subjects():
-            scope = [store, "test", subject]
-            rows = self.api.query(
-                self.db("reviews"),
-                "SELECT store_key,environment,subject_id,kind,canonical_path FROM review_subjects "
-                "WHERE store_key=? AND environment=? AND (subject_id=? OR lower(canonical_path)=?)",
-                [*scope, path.casefold()],
-            )
-            names = self.api.query(
-                self.db("reviews"),
-                "SELECT public_name FROM review_subject_display_names "
-                "WHERE store_key=? AND environment=? AND subject_id=?", scope,
-            )
-            counters = self.api.query(
-                self.db("reviews"),
-                "SELECT version,contribution_count,rated_count,rating_sum FROM native_publication_versions "
-                "WHERE store_key=? AND environment=? AND subject_id=?", scope,
-            )
+            rows = self.read_operator_metadata("review-subject", {"subject_id": subject, "canonical_path": path})
+            names = self.read_operator_metadata("review-name", {"subject_id": subject})
+            counters = self.read_operator_metadata("review-counter", {"subject_id": subject})
             if (rows != [{"store_key": store, "environment": "test", "subject_id": subject,
                           "kind": kind, "canonical_path": path}]
                     or names != [{"public_name": label}] or len(counters) != 1):
@@ -1571,6 +1585,8 @@ class Installation(PostPurchaseOperator):
     def seed_subjects(self):
         if not self.config["reviews_enabled"]:
             return
+        if self.metadata_readback is not None:
+            raise ValueError("Worker metadata transport cannot seed or repair review subjects")
         store = self.config.get("store_key", "acorn-store")
         store_subject = self.config.get("store_review_subject")
         if store_subject is not None:
@@ -1967,6 +1983,8 @@ class Installation(PostPurchaseOperator):
         }
 
     def receipt(self):
+        if self.metadata_readback is not None:
+            raise ValueError("Worker metadata transport does not export customer/delivery receipts")
         health = self.doctor()
         merchant = self.config.get("store_key", "acorn-store")
         checkpoint = self.api.query(
@@ -2291,6 +2309,8 @@ class Installation(PostPurchaseOperator):
                 for i, path in enumerate(paths)]
 
     def migrate(self):
+        if self.metadata_readback is not None:
+            raise ValueError("Worker metadata transport cannot migrate databases")
         self.require_post_purchase_off()
         self.assert_resources()
         self.vault()
@@ -2398,14 +2418,7 @@ class Installation(PostPurchaseOperator):
             json.dumps(["reviews-suppression-key-check-v1", *params, "key1"], separators=(",", ":")).encode(),
             "sha256",
         ).hexdigest()
-        current = self.api.query(
-            self.db("context"),
-            "SELECT c.key_version,r.key_check FROM "
-            "review_suppression_key_current c JOIN review_suppression_key_registry r "
-            "USING(store_key,environment,installation_id,key_version) "
-            "WHERE c.store_key=? AND c.environment=? AND c.installation_id=?",
-            params,
-        )
+        current = self.read_operator_metadata("suppression-current")
         if current:
             if current != [{"key_version": "key1", "key_check": check}]:
                 raise ValueError("suppression key identity mismatch; restore original key, no rotation is performed")
@@ -2441,6 +2454,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True, help="private installation state directory")
     parser.add_argument("--credentials", type=Path, help="private documented test credential handoff JSON")
+    parser.add_argument("--operator-identity-evidence", type=Path,
+                        help="protected independent OAuth DB identity evidence; fixed Worker reads only")
+    parser.add_argument("--operator-identity-sha256", help="evidence digest from trusted executor configuration")
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan", help="write a non-secret plan; creates no cloud resources or keys")
     plan.add_argument("--config", type=Path, required=True)
@@ -2489,6 +2505,11 @@ def main():
     request.add_argument("--admin", action="store_true")
     args = parser.parse_args()
     try:
+        if bool(args.operator_identity_evidence) != bool(args.operator_identity_sha256):
+            raise ValueError("operator identity evidence and trusted digest are both required")
+        if args.operator_identity_evidence and args.command not in (
+                'build', 'deploy', 'verify', 'doctor', 'pause', 'reconfigure-catalogue', 'reconfigure-test-recipients'):
+            raise ValueError("this command does not support fixed Worker metadata readback")
         if args.command == 'first-send-order':
             validate_receipt_destination(args.directory, args.receipt)
         args.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2510,7 +2531,10 @@ def main():
                 }
             else:
                 credentials = read_private(args.credentials) if args.credentials else None
-                installation = Installation(args.directory, credentials)
+                options = ({"operator_identity_evidence": args.operator_identity_evidence,
+                            "operator_identity_sha256": args.operator_identity_sha256}
+                           if args.operator_identity_evidence else {})
+                installation = Installation(args.directory, credentials, **options)
                 if args.command == 'first-send-order':
                     if args.dry_run:
                         result = installation.first_send_order(args.order, args.confirm_test_order,
