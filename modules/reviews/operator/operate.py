@@ -1522,7 +1522,7 @@ class Installation(PostPurchaseOperator):
                 self.set_worker_visibility(role, False)
             result = self.upload_worker(role, node, build)
             if self.metadata_readback is not None and role == "source":
-                self.metadata_readback.source_provenance.verify(result["id"], mode="disabled")
+                self.metadata_readback.source_provenance.verify(result["id"], mode="disabled", successor=True)
                 progress["metadata_source_publish_pending"] = result["id"]
                 self.save()
             self.api.publish(self.name(role), result["id"])

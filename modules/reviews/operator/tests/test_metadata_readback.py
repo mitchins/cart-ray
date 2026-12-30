@@ -311,8 +311,9 @@ def test_interrupted_deployment_retains_proven_predecessor(remote, monkeypatch):
     remote.op.verify_existing_review_subjects()
 
 
-@pytest.mark.parametrize('published', [False, True])
-def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(remote, monkeypatch, published):
+@pytest.mark.parametrize(('published', 'successor_matches'), [(False, True), (True, True), (False, False)])
+def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(
+        remote, monkeypatch, published, successor_matches):
     stage_release(remote, monkeypatch)
     target = '33333333-3333-4333-8333-333333333333'
     from cartray.source_provenance import module_manifest, settings_digest, validate_proof
@@ -340,6 +341,10 @@ def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(remot
             'merchant_inputs_sha256': context[field], 'commerce_input_sha256': '1' * 64,
             'modules': module_manifest(content['modules'], provider=True),
             'settings_sha256': {mode: settings_digest(content, mode=mode) for mode in ('disabled', 'test')}}
+    if not successor_matches:
+        successor = copy.deepcopy(content['modules'])
+        successor[0]['content_base64'] = base64.b64encode(b'distinct approved successor catalogue').decode()
+        approval['expectations']['successor']['modules'] = module_manifest(successor, provider=True)
     remote.op.metadata_readback.source_provenance.proof = validate_proof(approval, context, identity)
 
     def actual_content(name, version):
@@ -359,6 +364,14 @@ def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(remot
             raise operations.CloudError('publish acknowledgement lost')
 
     remote.op.api.publish = lost_ack
+    if not successor_matches:
+        before = list(remote.connection.iterdump())
+        with pytest.raises(ValueError, match='independent successor expectation'):
+            remote.op.deploy(verify_existing_review_subjects=True)
+        assert not any(event[0] == 'publish' and event[1] == remote.op.name('source') for event in remote.events)
+        assert not remote.op.state['deployment'].get('metadata_source_publish_pending')
+        assert list(remote.connection.iterdump()) == before
+        return
     with pytest.raises(operations.CloudError, match='acknowledgement'):
         remote.op.deploy(verify_existing_review_subjects=True)
     progress = remote.op.state['deployment']

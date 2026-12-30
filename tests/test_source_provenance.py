@@ -45,7 +45,8 @@ def provenance():
             'merchant_inputs_sha256': context[field], 'commerce_input_sha256': '1' * 64,
             'modules': proof.module_manifest(expected['modules'], provider=True),
             'settings_sha256': {mode: proof.settings_digest(expected, mode=mode) for mode in ('disabled', 'test')}}
-    versions = {SUCCESSOR: expected, PREDECESSOR: version(PREDECESSOR, b'accepted older code', 'test')}
+    versions = {SUCCESSOR: expected, PREDECESSOR: version(PREDECESSOR, b'accepted older code', 'test'),
+                BOOTSTRAP: version(BOOTSTRAP, b'bootstrap code', 'test')}
     calls = []
 
     def content(name, identifier):
@@ -80,6 +81,30 @@ def test_known_predecessor_can_have_an_off_clone_without_changing_code(provenanc
     provenance.versions[SUCCESSOR] = version(SUCCESSOR, b'accepted older code', 'disabled')
     provenance.verifier.verify(SUCCESSOR, mode='disabled')
     assert provenance.calls == [('fixed-test-source', SUCCESSOR), ('fixed-test-source', PREDECESSOR)]
+
+
+def test_replacement_deployment_cannot_use_predecessor_bytes_or_metadata_cache(provenance):
+    expected = provenance.manifest['expectations']['successor']
+    expected['modules'] = proof.module_manifest(version(SUCCESSOR, b'new catalogue')['modules'], provider=True)
+    provenance.verifier.verify(SUCCESSOR)  # Legitimate predecessor metadata eligibility is insufficient.
+    with pytest.raises(ValueError, match='successor'):
+        provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+    with pytest.raises(ValueError, match='successor'):
+        provenance.verifier.verify(PREDECESSOR, mode='disabled', successor=True)
+
+
+@pytest.mark.parametrize('anchor', [BOOTSTRAP, PREDECESSOR])
+def test_explicit_mode_is_enforced_for_anchors_and_cache_hits(provenance, anchor):
+    provenance.verifier.verify(anchor)
+    provenance.verifier.verify(anchor, mode='test')
+    with pytest.raises(ValueError, match='mode'):
+        provenance.verifier.verify(anchor, mode='disabled')
+
+
+def test_successor_deployment_accepts_only_the_exact_successor_variant(provenance):
+    provenance.verifier.verify(SUCCESSOR, mode='disabled', successor=True)
+    with pytest.raises(ValueError, match='mode'):
+        provenance.verifier.verify(SUCCESSOR, mode='test', successor=True)
 
 
 @pytest.mark.parametrize('mutation', ['code', 'type', 'duplicate', 'extra-binding', 'db', 'mode',

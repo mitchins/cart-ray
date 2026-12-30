@@ -107,7 +107,10 @@ Other source versions require authenticated immutable provider modules/settings
 matching either approved expectation (or an OFF/TEST-only clone of the immutable
 anchored predecessor). Actual bindings and active version are checked before
 and after every metadata read. Candidate source versions are verified before
-publish. Unknown code/config never gains trust by matching mutable inventory.
+publish. Replacement deployment requires the exact successor expectation, not
+merely metadata-read eligibility or an approved predecessor clone. Explicit
+OFF/TEST mode checks apply even to anchored UUIDs and cached results. Unknown
+code/config never gains trust by matching mutable inventory.
 
 Existing OFF lost-ACK transition recovery may observe a proven OFF target already
 live and complete without republishing it. Unknown outcomes remain fail-closed;
