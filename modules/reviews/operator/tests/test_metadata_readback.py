@@ -139,7 +139,7 @@ def batch_remote(remote, request, monkeypatch):
     return remote
 
 
-def test_subject_batch_93_subjects_279_fixed_reads_six_real_api_gets(batch_remote):
+def test_subject_batch_93_subjects_preserves_visibility_but_batches_identity_gets(batch_remote):
     from cloud import API
 
     remote = batch_remote
@@ -172,7 +172,7 @@ def test_subject_batch_93_subjects_279_fixed_reads_six_real_api_gets(batch_remot
     provider.version = lambda name: API.version(provider, name)
     remote.events.clear()
     remote.op.verify_existing_review_subjects()
-    assert sum(event[0] == 'api-get' for event in remote.events) == 6
+    assert sum(event[0] == 'api-get' for event in remote.events) == 6 + 2 * 279
     reads = [event for event in remote.events if event[0] == 'private']
     assert len(reads) == 279
     assert {event[3]['operation'] for event in reads} == {'review-subject', 'review-name', 'review-counter'}
@@ -230,6 +230,26 @@ def test_batch_rejects_nested_use_and_ordinary_reads_remain_bracketed(remote):
     remote.events.clear()
     remote.op.read_operator_metadata('migration-namespaces')
     assert sum(event[0] == 'version' for event in remote.events) == 2
+
+
+@pytest.mark.parametrize('public_observation', [3, 4])
+def test_transient_public_visibility_with_private_batch_boundaries_still_rejects(batch_remote, monkeypatch,
+                                                                              public_observation):
+    remote = batch_remote
+    observations = []
+
+    def visibility(_role):
+        observations.append(len(observations) + 1)
+        return ['source is public'] if len(observations) == public_observation else []
+
+    monkeypatch.setattr(remote.op, 'worker_visibility_errors', visibility)
+    effects = []
+    with pytest.raises(ValueError, match='remain private'):
+        remote.op.verify_existing_review_subjects()
+        effects.append('deployment may proceed')
+    assert not effects
+    assert len([event for event in remote.events if event[0] == 'private']) == 1
+    assert remote.op.metadata_readback._batch_version is None
 
 
 def test_batch_body_and_end_failures_are_both_preserved(remote):

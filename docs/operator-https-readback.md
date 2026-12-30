@@ -28,7 +28,7 @@ descriptors; an older class accepting only arbitrary kwargs is not support.
 The pin must be a canonical bare lowercase HTTPS origin with no userinfo, port,
 path, query, fragment, whitespace/control characters or alternate spelling. It
 must equal the independently validated installation `config.storefront_origin`.
-The same comparison runs before every observation and in its live after-check;
+The same comparison runs before every request and at both full identity checks;
 the destination is always built from the trusted argument, never inventory.
 Both independent identity evidence and its trusted digest are mandatory. Existing
 source-context fields, proof semantics, DB scope and live provenance stay intact.
@@ -51,8 +51,12 @@ source-context fields, proof semantics, DB scope and live provenance stay intact
   non-JSON numbers, oversized/truncated responses and HTTP/network errors reject.
   Diagnostics never include the response body or token.
 - Existing format/operation/rows/version/store/installation validation remains
-  unchanged. Actual Source provenance, DB/auth bindings and private visibility
-  are checked before AND after the request. SQL and unknown scope arguments fail
+  unchanged. Ordinary reads check Source provenance, DB/auth bindings and private
+  visibility before AND after the request. Subject scans check full live identity
+  at both batch boundaries and private visibility before AND after every request.
+  Every response must match the opening immutable version and fixed scope; no
+  deployment may proceed until the closing full check succeeds. These are sampled
+  checks, not continuous attestation of out-of-band changes. SQL and unknown scope arguments fail
   existing validation; the Source still authenticates and enforces all seven ops.
 
 Selecting HTTPS never invokes Wrangler/private bindings and never falls back to

@@ -20,13 +20,17 @@ the parent-owned protected bootstrap configuration, outside merchant inputs and
 staff-writable operation records. Never hand OAuth credentials to the publisher.
 The publisher cannot create, replace or edit this trust record.
 
-On every resource assertion and metadata call, independently inspect the actual
+On every resource assertion and ordinary metadata call, independently inspect the actual
 source Worker through the live control plane. Check the fixed account/script,
 active version, test environment, installation/merchant identities, private
 visibility and exactly one `DB` D1 binding matching the independently verified
 UUID. Reject duplicates, missing bindings and drift. Check again after readback
 and require the response's `CF_VERSION_METADATA.id` to equal that same active
-version. Trust only a reviewed retained predecessor or approved successor; a
+version. Read-only subject scans may share full identity checks at batch entry
+and exit while preserving private-visibility checks before and after every
+request. Each response still matches the opening version and scope, with no
+deployment permitted before successful batch closure. Sampling does not promise
+continuous detection of out-of-band changes. Trust only a reviewed retained predecessor or approved successor; a
 Worker response cannot enroll a version or database.
 
 The owner-approved identity change is explicit: the DB name is independently
