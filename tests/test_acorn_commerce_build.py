@@ -244,6 +244,7 @@ def test_clean_build_checks_source_and_no_bundle_output(tmp_path, monkeypatch):
     state = {"tamper_source": False, "tamper_redeploy": False}
 
     def fake_run(args, project, env):
+        assert env['PYTHONPATH'] == str(project / 'src')
         if "--outdir" not in args:
             return
         out = Path(args[args.index("--outdir") + 1])

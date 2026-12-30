@@ -507,6 +507,9 @@ def main() -> None:
         archive = subprocess.check_output(["git", "archive", commit], cwd=ROOT)
         with tarfile.open(fileobj=io.BytesIO(archive)) as src:
             src.extractall(project, filter="data")
+        # The outer proof entry loads pinned source, but compiler subprocesses
+        # must import this archive and its sealed merchant-input snapshot.
+        env['PYTHONPATH'] = str(project / 'src')
         if args.merchant_input:
             private = project / "merchant-input"
             input_digest = snapshot_merchant_inputs(args.merchant_input, private, lock_bytes)
