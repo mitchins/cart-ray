@@ -45,6 +45,7 @@ database_id = "44444444-4444-4444-8444-444444444444"
 
 def test_actual_native_private_setting_is_required_and_mode_only_changes_its_binding(profile):
     settings = producer.profile_settings(profile)
+    assert settings['usage_model'] == 'standard'
     assert settings_digest(settings, mode='disabled') != settings_digest(settings, mode='test')
     for change in ('workers_dev = true', 'workers_dev = "false"', ''):
         changed = {**profile, 'wrangler_config': profile['wrangler_config'].replace('workers_dev = false', change)}

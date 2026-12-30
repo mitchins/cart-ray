@@ -14,6 +14,7 @@ from pathlib import Path
 from cartray.fingerprints import fingerprint_entries
 from cartray.source_provenance import (
     CONTEXT_FIELDS,
+    DEFAULT_USAGE_MODEL,
     canonical,
     digest,
     hex_digest,
@@ -105,7 +106,8 @@ def profile_settings(profile):
         raise ValueError('invalid source secret-binding names')
     bindings += [{'name': name, 'type': 'secret_text'} for name in names]
     settings = {'main_module': 'worker.py', 'compatibility_date': config['compatibility_date'],
-                'compatibility_flags': config['compatibility_flags'], 'bindings': bindings}
+                'compatibility_flags': config['compatibility_flags'], 'bindings': bindings,
+                'usage_model': DEFAULT_USAGE_MODEL}
     # Validate all represented settings and prohibit unrepresented capabilities.
     allowed = {'name', 'account_id', 'main', 'compatibility_date', 'compatibility_flags', 'build', 'vars',
                'd1_databases', 'services', 'ratelimits', 'r2_buckets', 'version_metadata', 'secrets', 'workers_dev'}

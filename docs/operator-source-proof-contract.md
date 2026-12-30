@@ -86,17 +86,28 @@ modules. Content types use the existing native artifact rule: `.py` is
 
 `settings_sha256` has exactly `disabled` and `test`. The shared native
 normalizer hashes canonical UTF-8 JSON (`sort_keys=True`, separators `(',',':')`)
-over `{main_module, compatibility_date, compatibility_flags, bindings}`. Flags
+over `{main_module, compatibility_date, compatibility_flags, bindings, usage_model}`. Flags
 and normalized bindings are sorted, duplicates/unsupported semantic fields
 rejected. Secret bindings include NAMES/types only; no secret contents. The
 only OFF/TEST difference is `CARTRAY_POST_PURCHASE_MODE`.
 Provider response fields are closed: only represented settings, module content,
 explicit observational version metadata and empty unsupported execution fields
 are accepted. Nonempty limits, placement, cache settings, exports, containers,
-usage model, dependency metadata or other unsupported semantics fail closed;
+dependency metadata or other unsupported semantics fail closed;
 unknown fields fail even if false/empty. The provider's derived `env` alias is
-accepted only when it exactly matches the raw `bindings` entries without names.
+accepted only as a non-null object matching the raw `bindings` entries without
+names, compared using canonical JSON so booleans, integers and floats cannot
+alias one another. An absent `env` is supported; an explicit null is rejected.
 No provider-selected execution limit is silently treated as an approved default.
+The independently observed existing UAT API response reports `usage_model` as
+`standard`. This is represented explicitly in every producer/consumer settings
+digest; an omitted field normalizes to the documented standard default. Only
+`standard` is supported: other model strings, null, empty or malformed values
+are rejected. Proofs must be regenerated for this normalized settings shape;
+old settings hashes do not authorize a newly verified successor.
+
+Provider contract references: [version readback](https://developers.cloudflare.com/api/workers/versions/methods/get/)
+and [documented usage-model default](https://developers.cloudflare.com/api/workers/legacy/scripts/usage-model/methods/update/).
 
 The existing root renderer validates all context/profile/native pins and the
 actual sealed package fingerprints, bounds/schema, then exclusively and
