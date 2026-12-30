@@ -229,36 +229,47 @@ class SourceProvenance:
             raise ValueError('immutable source version differs')
         return result
 
-    def verify(self, version, *, mode=None):
+    def verify(self, version, *, mode=None, successor=False):
         uuid(version)
+        if mode not in (None, 'disabled', 'test'):
+            raise ValueError('unsupported source mode')
         anchors = {self.identity['source_version']}
         if self.proof is not None:
             anchors.add(self.proof['predecessor_source_version'])
-        if version in anchors:
+        if version in anchors and mode is None and not successor:
             return
-        if version in self.verified:
-            if mode is not None and self.verified[version] != mode:
+        # Metadata eligibility must never authorize replacement deployment.
+        key = (version, successor)
+        if key in self.verified:
+            if mode is not None and self.verified[key] != mode:
                 raise ValueError('source successor mode differs')
             return
-        if self.proof is None:
+        if self.proof is None and (version not in anchors or successor):
             raise ValueError('independent source provenance is required for successor versions')
         actual = self.content(version)
-        modules = module_manifest(actual.get('modules'), provider=True)
         settings = source_settings(actual)
         observed_mode = next(item['text'] for item in settings['bindings']
                              if item['name'] == 'CARTRAY_POST_PURCHASE_MODE')
         if mode is not None and mode != observed_mode:
             raise ValueError('source successor mode differs')
-        sha = digest(canonical(settings))
-        if any(modules == expected['modules'] and sha == expected['settings_sha256'][observed_mode]
-               for expected in self.proof['expectations'].values()):
-            self.verified[version] = observed_mode
+        if version in anchors and not successor:
+            self.verified[key] = observed_mode
             return
+        modules = module_manifest(actual.get('modules'), provider=True)
+        sha = digest(canonical(settings))
+        expectations = self.proof['expectations']
+        allowed = [expectations['successor']] if successor else expectations.values()
+        if any(modules == expected['modules'] and sha == expected['settings_sha256'][observed_mode]
+               for expected in allowed):
+            self.verified[key] = observed_mode
+            return
+        if successor:
+            raise ValueError('replacement source does not match the independent successor expectation')
         # A previously accepted immutable predecessor may have an older build.
         # Its exact code/config can change only the established delivery mode.
         predecessor = self.content(self.proof['predecessor_source_version'])
         if (modules == module_manifest(predecessor.get('modules'), provider=True)
                 and settings == source_settings(predecessor, mode=observed_mode)):
-            self.verified[version] = observed_mode
+            self.verified[key] = observed_mode
             return
         raise ValueError('immutable source modules/configuration lack independent provenance')

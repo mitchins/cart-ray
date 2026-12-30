@@ -70,6 +70,11 @@ def test_pause_recovers_lost_off_publish_ack_without_republishing_source(remote,
 
     op.api.version = lambda name: copy.deepcopy(snapshots[active[name]])
     op.api.request, op.api.publish = request, publish
+    def content(name, version):
+        calls.append(('content', name, version))
+        return {'id': version, 'main_module': 'worker.py', 'compatibility_date': '2026-08-31',
+                'compatibility_flags': ['python_workers'], 'bindings': snapshots[version]['resources']['bindings']}
+    op.api.source_version_content = content
     monkeypatch.setattr('post_purchase_operator.time.sleep', lambda seconds: calls.append(('settle', seconds)))
     before = list(remote.connection.iterdump())
     with pytest.raises(operations.CloudError, match='acknowledgment lost'):
