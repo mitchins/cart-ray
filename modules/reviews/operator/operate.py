@@ -322,7 +322,7 @@ def validate_config(config):
 
 class Installation(PostPurchaseOperator):
     def __init__(self, directory, credentials=None, api=None, *, credential_provider=None,
-                 operator_identity_evidence=None, operator_identity_sha256=None):
+                 operator_identity_evidence=None, operator_identity_sha256=None, operator_source_context=None):
         self.directory = Path(directory).resolve()
         self.state_path = self.directory / "inventory.json"
         self.vault_path = self.directory / "secrets.json"
@@ -395,7 +395,10 @@ class Installation(PostPurchaseOperator):
             if operator_identity_evidence is None or operator_identity_sha256 is None:
                 raise ValueError("operator identity evidence and trusted digest are both required")
             from metadata_readback import MetadataReadback
-            self.metadata_readback = MetadataReadback(self, operator_identity_evidence, operator_identity_sha256)
+            self.metadata_readback = MetadataReadback(self, operator_identity_evidence, operator_identity_sha256,
+                                                      operator_source_context)
+        elif operator_source_context is not None:
+            raise ValueError("source provenance requires independent database identity evidence")
 
     @staticmethod
     def gel_inputs(manifest, assets, content_path):
@@ -1536,6 +1539,7 @@ class Installation(PostPurchaseOperator):
                 self.set_worker_visibility(role, False)
             result = self.upload_worker(role, node, build)
             if self.metadata_readback is not None and role == "source":
+                self.metadata_readback.source_provenance.verify(result["id"], mode="disabled")
                 progress["metadata_source_publish_pending"] = result["id"]
                 self.save()
             self.api.publish(self.name(role), result["id"])
