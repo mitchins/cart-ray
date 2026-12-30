@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 
 from operator_https_readback import read_https, validate_origin
@@ -68,6 +69,21 @@ class MetadataReadback:
         self.identity = load_identity(path, expected_sha256)
         self.check_scope()
         self.source_provenance = SourceProvenance(installation.api, self.identity, source_context)
+        self._batch_version = None
+
+    @contextmanager
+    def batch(self):
+        """Validate one read-only observation group before its caller can proceed."""
+        if self._batch_version is not None:
+            raise ValueError("operator metadata read batches cannot be nested")
+        version = self.live_identity()
+        self._batch_version = version
+        try:
+            yield
+        finally:
+            self._batch_version = None
+            if self.live_identity() != version:
+                raise ValueError("operator readback source changed during observation")
 
     def check_scope(self):
         op, identity = self.installation, self.identity
@@ -118,7 +134,8 @@ class MetadataReadback:
     def read(self, operation, arguments):
         op = self.installation
         statement(operation, arguments, merchant=op.config["store_key"], installation=op.config["namespace"])
-        version = self.live_identity()
+        self.check_scope()
+        version = self._batch_version if self._batch_version is not None else self.live_identity()
         payload = {"operation": operation, "arguments": arguments}
         token = op.vault()["post_purchase_token"]
         if self.readback_origin is None:
@@ -133,6 +150,6 @@ class MetadataReadback:
                 or result["installation_id"] != op.config["namespace"]):
             raise ValueError("operator metadata response identity differs")
         rows = validate_rows(result["rows"], operation)
-        if self.live_identity() != version:
+        if self._batch_version is None and self.live_identity() != version:
             raise ValueError("operator readback source changed during observation")
         return rows

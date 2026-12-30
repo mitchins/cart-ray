@@ -121,7 +121,135 @@ def test_fixed_metadata_preserves_actual_schema_suppression_subjects_and_fence(r
     reads = [event for event in events if event[0] == 'private']
     assert reads and all(set(event[3]) == {'operation', 'arguments'} for event in reads)
     assert all(event[1].startswith('SELECT') for event in events if event[0] == 'sqlite')
-    assert sum(event[0] == 'version' for event in events) >= 2 * len(reads)
+    subject_reads = sum(event[3]['operation'].startswith('review-') for event in reads)
+    assert sum(event[0] == 'version' for event in events) >= 2 * (len(reads) - subject_reads) + 2
+
+
+@pytest.fixture(params=['private', 'https'])
+def batch_remote(remote, request, monkeypatch):
+    if request.param == 'https':
+        remote.op.config['storefront_origin'] = 'https://shop.example.test'
+        remote.op.metadata_readback.readback_origin = 'https://shop.example.test'
+
+        def https(origin, payload, token):
+            assert origin == 'https://shop.example.test'
+            return remote.op.private('SOURCE', '/internal/operator-readback', payload, token)
+
+        monkeypatch.setattr('metadata_readback.read_https', https)
+    return remote
+
+
+def test_subject_batch_93_subjects_279_fixed_reads_six_real_api_gets(batch_remote):
+    from cloud import API
+
+    remote = batch_remote
+    subjects = [(f'batch-{i}', f'/products/batch-{i}/', f'Batch {i}') for i in range(93)]
+    remote.op.config['subject_details'] = subjects
+    remote.op.config.pop('store_review_subject', None)
+    db = remote.connection
+    db.executemany("INSERT INTO review_subjects VALUES ('acorn-store','test',?,'product',?)",
+                   [(subject, path) for subject, path, _ in subjects])
+    db.executemany("INSERT INTO review_subject_display_names VALUES ('acorn-store','test',?,?)",
+                   [(subject, name) for subject, _, name in subjects])
+    db.executemany("INSERT INTO native_publication_versions VALUES ('acorn-store','test',?,9,4,2,8)",
+                   [(subject,) for subject, _, _ in subjects])
+    db.commit()
+    before = list(db.iterdump())
+    provider = remote.op.api
+
+    def request(path, method='GET', data=None, **kwargs):
+        remote.events.append(('api-get', path, method))
+        assert method == 'GET' and data is None
+        prefix = f'workers/scripts/{remote.op.name("source")}'
+        if path == prefix + '/deployments':
+            return [{'created_on': '2026-12-30', 'versions': [{'version_id': VERSION, 'percentage': 100}]}]
+        if path == prefix + '/versions/' + VERSION:
+            return copy.deepcopy(remote.actual)
+        assert path == prefix + '/subdomain'
+        return {'enabled': False, 'previews_enabled': False}
+
+    provider.request = request
+    provider.version = lambda name: API.version(provider, name)
+    remote.events.clear()
+    remote.op.verify_existing_review_subjects()
+    assert sum(event[0] == 'api-get' for event in remote.events) == 6
+    reads = [event for event in remote.events if event[0] == 'private']
+    assert len(reads) == 279
+    assert {event[3]['operation'] for event in reads} == {'review-subject', 'review-name', 'review-counter'}
+    assert all(event[1].startswith('SELECT') for event in remote.events if event[0] == 'sqlite')
+    assert list(db.iterdump()) == before
+
+
+@pytest.mark.parametrize('change', ['response-version', 'response-scope', 'response-rows',
+                                  'end-version', 'end-binding', 'end-visibility', 'body'])
+def test_batch_failures_never_allow_caller_effects_and_clear_batch(batch_remote, change):
+    remote = batch_remote
+    private = remote.op.private
+    body_error = RuntimeError('body failed')
+
+    def changed(*args):
+        result = private(*args)
+        if change == 'response-version':
+            result['version_id'] = '33333333-3333-4333-8333-333333333333'
+        elif change == 'response-scope':
+            result['store_key'] = 'other'
+        elif change == 'response-rows':
+            result['rows'] = [{'unexpected': True}]
+        elif change == 'end-version':
+            remote.actual['id'] = '33333333-3333-4333-8333-333333333333'
+        elif change == 'end-binding':
+            remote.actual['resources']['bindings'][0]['database_id'] = '33333333-3333-4333-8333-333333333333'
+        elif change == 'end-visibility':
+            remote.op.api.request = lambda *_: {'enabled': True, 'previews_enabled': False}
+        elif change == 'body':
+            raise body_error
+        return result
+
+    remote.op.private = changed
+    effects = []
+    before = list(remote.connection.iterdump())
+    with pytest.raises((ValueError, RuntimeError)) as error:
+        remote.op.verify_existing_review_subjects()
+        effects.append('after verification')
+    if change == 'body':
+        assert error.value is body_error
+    assert not effects
+    assert remote.op.metadata_readback._batch_version is None
+    assert sum(event[0] == 'version' for event in remote.events) == 2
+    assert list(remote.connection.iterdump()) == before
+
+
+def test_batch_rejects_nested_use_and_ordinary_reads_remain_bracketed(remote):
+    adapter = remote.op.metadata_readback
+    with adapter.batch():
+        with pytest.raises(ValueError, match='nested'):
+            with adapter.batch():
+                pytest.fail('nested body ran')
+        remote.op.read_operator_metadata('migration-namespaces')
+    assert sum(event[0] == 'version' for event in remote.events) == 2
+    remote.events.clear()
+    remote.op.read_operator_metadata('migration-namespaces')
+    assert sum(event[0] == 'version' for event in remote.events) == 2
+
+
+def test_batch_body_and_end_failures_are_both_preserved(remote):
+    body_error = RuntimeError('body failed')
+    with pytest.raises(ValueError, match='remain private') as error:
+        with remote.op.metadata_readback.batch():
+            remote.op.api.request = lambda *_: {'enabled': True, 'previews_enabled': False}
+            raise body_error
+    assert error.value.__context__ is body_error
+    assert remote.op.metadata_readback._batch_version is None
+
+
+def test_batch_rejects_different_trusted_end_version(remote, monkeypatch):
+    adapter = remote.op.metadata_readback
+    identities = iter([VERSION, '33333333-3333-4333-8333-333333333333'])
+    monkeypatch.setattr(adapter, 'live_identity', lambda: next(identities))
+    with pytest.raises(ValueError, match='source changed'):
+        with adapter.batch():
+            remote.op.read_operator_metadata('migration-namespaces')
+    assert adapter._batch_version is None
 
 
 @pytest.mark.parametrize('mutation', ['uuid', 'duplicate', 'version', 'scope', 'auth', 'version-binding'])
