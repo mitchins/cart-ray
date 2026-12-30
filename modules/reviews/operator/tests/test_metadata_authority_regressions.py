@@ -13,7 +13,7 @@ from cartray.order_reviews import StoreReviewSubject
 from topology import graph, secret_bindings
 
 
-def test_mutable_inventory_cannot_enroll_a_different_live_source(remote):
+def test_mutable_inventory_cannot_enroll_a_different_live_source(remote):  # noqa: F811 -- imported fixture
     unapproved = '33333333-3333-4333-8333-333333333333'
     remote.actual['id'] = unapproved
     remote.env['CF_VERSION_METADATA'].id = unapproved
@@ -23,7 +23,7 @@ def test_mutable_inventory_cannot_enroll_a_different_live_source(remote):
     assert not any(event[0] in ('private', 'sqlite') for event in remote.events)
 
 
-def test_pause_recovers_lost_off_publish_ack_without_republishing_source(remote, monkeypatch):
+def test_pause_recovers_lost_off_publish_ack_without_republishing_source(remote, monkeypatch):  # noqa: F811
     op = remote.op
     on = '33333333-3333-4333-8333-333333333333'
     handler_on = '44444444-4444-4444-8444-444444444444'
@@ -82,7 +82,7 @@ def test_pause_recovers_lost_off_publish_ack_without_republishing_source(remote,
     assert list(remote.connection.iterdump()) == before
 
 
-def test_configured_leading_hyphen_subject_survives_both_read_transports(remote):
+def test_configured_leading_hyphen_subject_survives_both_read_transports(remote):  # noqa: F811 -- imported fixture
     subject = {'subject_id': '-shop', 'path': '/reviews/', 'name': 'Shop'}
     assert StoreReviewSubject.parse(json.dumps(subject)).subject_id == '-shop'
     op, selected = remote.op, remote.op.metadata_readback
