@@ -1,7 +1,10 @@
 """Producer input boundaries; actual offline builds are qualified separately."""
 
 import copy
+import csv
 import importlib.util
+import runpy
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -215,3 +218,26 @@ def test_producer_rejects_input_drift_before_building(proof_inputs, mutation):
     with pytest.raises(ValueError):
         producer.build_proof(args)
     assert not any(command[0] != 'git' for command, _ in proof_inputs.calls)
+
+
+def test_summary_only_shared_lock_deliberately_rejects_commercial_catalogue_changes(tmp_path, monkeypatch):
+    from cartray.errors import CatalogueValidationError
+
+    fixtures = ROOT / 'catalogue/real-test-subset'
+    with (fixtures / 'catalogue.csv').open(newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    rows[0]['title'] += ' Commercial change outside summary-only scope'
+    catalogue = tmp_path / 'catalogue.csv'
+    with catalogue.open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    output = tmp_path / 'compiled.py'
+    monkeypatch.setattr(sys, 'argv', ['compile_catalogue', '--catalogue', str(catalogue),
+        '--preflight-lock', str(fixtures / 'stripe-test-preflight.lock.json'),
+        '--fulfilment-expansions', str(fixtures / 'fulfilment-expansions.json'),
+        '--presentation', str(fixtures / 'catalogue-presentation.csv'),
+        '--product-assets', str(ROOT / 'storefront/assets/products'), '--output', str(output)])
+    with pytest.raises(CatalogueValidationError, match='catalogue does not match reviewed preflight'):
+        runpy.run_path(str(ROOT / 'scripts/compile_catalogue.py'), run_name='__main__')
+    assert not output.exists()
