@@ -103,3 +103,51 @@ def test_configured_leading_hyphen_subject_survives_both_read_transports(remote)
         except ValueError as error:
             failures.append((mode, str(error)))
     assert failures == []
+
+
+@pytest.mark.parametrize('already_live', [False, True])
+def test_test_restoration_always_uses_successor_authority_before_effects(remote, monkeypatch, already_live):  # noqa: F811
+    op = remote.op
+    target = '33333333-3333-4333-8333-333333333333'
+    before = list(remote.connection.iterdump())
+    checks = []
+    monkeypatch.setattr(op, 'post_purchase_live_version', lambda *_: target if already_live else VERSION)
+    monkeypatch.setattr(op, 'check_post_purchase_version', lambda *_args, **_kwargs: None)
+
+    def verify(version, **kwargs):
+        checks.append((version, kwargs))
+        # Content/variant rejection is exercised by the real verifier tests;
+        # this checks the native transition's authorization boundary and ordering.
+        assert kwargs == {'mode': 'test', 'successor': True}
+        raise ValueError('unapproved successor bytes')
+
+    monkeypatch.setattr(op.metadata_readback.source_provenance, 'verify', verify)
+    op.api.request = lambda *_: {'id': target}
+    op.api.publish = lambda *_: pytest.fail('must reject before publish')
+    monkeypatch.setattr(op, 'set_worker_visibility', lambda *_: pytest.fail('must reject before visibility effects'))
+    with pytest.raises(ValueError, match='unapproved successor'):
+        op.set_post_purchase_version('source', target, 'test',
+                                     {'post_purchase_disabled_versions': {'source': VERSION}},
+                                     {'operation': 'activate'})
+    assert checks == [(target, {'mode': 'test', 'successor': True})]
+    assert list(remote.connection.iterdump()) == before
+
+
+def test_live_test_recovery_is_checked_before_the_transition_publish_loop(remote, monkeypatch):  # noqa: F811
+    op = remote.op
+    target = '33333333-3333-4333-8333-333333333333'
+    checks = []
+    op.api.version = lambda name: {'id': target}
+    monkeypatch.setattr(op, 'check_post_purchase_version', lambda *_args, **_kwargs: None)
+
+    def verify(version, **kwargs):
+        checks.append((version, kwargs))
+        raise ValueError('unapproved successor bytes')
+
+    monkeypatch.setattr(op.metadata_readback.source_provenance, 'verify', verify)
+    with pytest.raises(ValueError, match='unapproved successor'):
+        op.post_purchase_live_version('source',
+                                     {'versions': {'source': target},
+                                      'post_purchase_disabled_versions': {'source': VERSION}},
+                                     {'operation': 'activate'})
+    assert checks == [(target, {'mode': 'test', 'successor': True})]
