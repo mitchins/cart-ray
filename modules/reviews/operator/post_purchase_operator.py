@@ -210,6 +210,9 @@ class PostPurchaseOperator:
         self.check_post_purchase_version(role, mode, actual, actual["id"],
                                          allow_legacy_admission=(actual["id"] in {disabled, recorded}
                                                                  or transition["operation"] == "disable"))
+        if (role == 'source' and self.metadata_readback is not None
+                and transition['operation'] == 'activate' and mode == 'test'):
+            self.metadata_readback.source_provenance.verify(actual['id'], mode='test', successor=True)
         return actual["id"]
 
     def post_purchase_visibility_errors(self, role):
@@ -225,6 +228,8 @@ class PostPurchaseOperator:
         if current != target:
             staged = self.api.request(f"workers/scripts/{self.name(role)}/versions/{target}")
             self.check_post_purchase_version(role, mode, staged, target, allow_legacy_admission=legacy)
+        if role == 'source' and self.metadata_readback is not None:
+            self.metadata_readback.source_provenance.verify(target, mode=mode, successor=(mode == 'test'))
         private = role == 'post-purchase' or self.config.get('source_mode','public')=='private'
         self.set_worker_visibility(role, not private)
         if current != target:
@@ -283,6 +288,8 @@ class PostPurchaseOperator:
             if not health["healthy"]:
                 raise ValueError("post-purchase deployment differs; resolve doctor findings before activation")
             if self.state.get("post_purchase_modes") == ON:
+                if self.metadata_readback is not None:
+                    self.post_purchase_live_version('source', deployment, {'operation': 'activate'})
                 return {"post_purchase": "already-active", "versions": dict(deployment["versions"]),
                         "activation_watermark": self.state["post_purchase_watermark"]}
             if any(deployment["versions"][role] != disabled[role] for role in POST_PURCHASE_ROLES):

@@ -1,5 +1,6 @@
 """Fixed Worker/native readbacks with actual SQLite, HTTP framing and API tracking."""
 
+import base64
 import copy
 import hashlib
 import json
@@ -310,10 +311,48 @@ def test_interrupted_deployment_retains_proven_predecessor(remote, monkeypatch):
     remote.op.verify_existing_review_subjects()
 
 
-@pytest.mark.parametrize('published', [False, True])
-def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(remote, monkeypatch, published):
+@pytest.mark.parametrize(('published', 'successor_matches'), [(False, True), (True, True), (False, False)])
+def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(
+        remote, monkeypatch, published, successor_matches):
     stage_release(remote, monkeypatch)
     target = '33333333-3333-4333-8333-333333333333'
+    from cartray.source_provenance import module_manifest, settings_digest, validate_proof
+
+    # This scenario concerns acknowledgment recovery after an approved upload.
+    # Supply a typed independent-root expectation, not an inventory enrollment.
+    context = {'operation_id': '66666666-6666-4666-8666-666666666666',
+               'claim_id': '77777777-7777-4777-8777-777777777777', 'request_sha256': 'a' * 64,
+               'native_source': 'b' * 40, 'profile_sha256': 'c' * 64, 'catalogue_lock_sha256': 'd' * 64,
+               'merchant_inputs_sha256': 'e' * 64, 'predecessor_merchant_inputs_sha256': 'f' * 64,
+               'predecessor_source_version': VERSION}
+    content = {'id': target, 'main_module': 'worker.py', 'compatibility_date': '2026-08-31',
+               'compatibility_flags': ['python_workers'],
+               'bindings': [*remote.actual['resources']['bindings'],
+                            {'name': 'CARTRAY_POST_PURCHASE_MODE', 'type': 'plain_text', 'text': 'disabled'}],
+               'modules': [{'name': 'worker.py', 'content_type': 'text/x-python',
+                            'content_base64': base64.b64encode(b'approved fixture source').decode()}]}
+    identity = remote.op.metadata_readback.identity
+    approval = {'schema': 'cartray.operator-source-proof.v1', **context, 'account_id': identity['account_id'],
+                'source_worker': identity['source_worker'], 'database_uuid': identity['database']['uuid'],
+                'bootstrap_source_version': VERSION, 'main_module': 'worker.py',
+                'compatibility_date': '2026-08-31', 'compatibility_flags': ['python_workers'], 'expectations': {}}
+    for name, field in (('predecessor', 'predecessor_merchant_inputs_sha256'), ('successor', 'merchant_inputs_sha256')):
+        approval['expectations'][name] = {
+            'merchant_inputs_sha256': context[field], 'commerce_input_sha256': '1' * 64,
+            'modules': module_manifest(content['modules'], provider=True),
+            'settings_sha256': {mode: settings_digest(content, mode=mode) for mode in ('disabled', 'test')}}
+    if not successor_matches:
+        successor = copy.deepcopy(content['modules'])
+        successor[0]['content_base64'] = base64.b64encode(b'distinct approved successor catalogue').decode()
+        approval['expectations']['successor']['modules'] = module_manifest(successor, provider=True)
+    remote.op.metadata_readback.source_provenance.proof = validate_proof(approval, context, identity)
+
+    def actual_content(name, version):
+        remote.events.append(('version-content', name, version))
+        assert name == remote.op.name('source') and version == target
+        return copy.deepcopy(content)
+
+    remote.op.api.source_version_content = actual_content
     monkeypatch.setattr(remote.op, 'upload_worker', lambda *args: {'id': target})
 
     def lost_ack(name, version):
@@ -325,6 +364,14 @@ def test_unknown_source_publish_is_held_not_implicitly_trusted_or_repeated(remot
             raise operations.CloudError('publish acknowledgement lost')
 
     remote.op.api.publish = lost_ack
+    if not successor_matches:
+        before = list(remote.connection.iterdump())
+        with pytest.raises(ValueError, match='independent successor expectation'):
+            remote.op.deploy(verify_existing_review_subjects=True)
+        assert not any(event[0] == 'publish' and event[1] == remote.op.name('source') for event in remote.events)
+        assert not remote.op.state['deployment'].get('metadata_source_publish_pending')
+        assert list(remote.connection.iterdump()) == before
+        return
     with pytest.raises(operations.CloudError, match='acknowledgement'):
         remote.op.deploy(verify_existing_review_subjects=True)
     progress = remote.op.state['deployment']

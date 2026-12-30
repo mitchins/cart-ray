@@ -8,6 +8,7 @@ import stat
 from pathlib import Path
 
 from cartray.operator_metadata import statement, validate_rows
+from cartray.source_provenance import SourceProvenance
 
 PATH = "/internal/operator-readback"
 UUID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
@@ -59,10 +60,11 @@ def load_identity(path, expected_sha256):
 
 
 class MetadataReadback:
-    def __init__(self, installation, path, expected_sha256):
+    def __init__(self, installation, path, expected_sha256, source_context=None):
         self.installation = installation
         self.identity = load_identity(path, expected_sha256)
         self.check_scope()
+        self.source_provenance = SourceProvenance(installation.api, self.identity, source_context)
 
     def check_scope(self):
         op, identity = self.installation, self.identity
@@ -83,12 +85,7 @@ class MetadataReadback:
         actual = op.api.version(op.name("source"))
         if not isinstance(actual, dict) or not isinstance(actual.get("id"), str) or not UUID.fullmatch(actual["id"]):
             raise ValueError("operator readback active source version is unavailable")
-        expected = deployment.get("versions", {}).get("source")
-        if (expected is None and deployment.get("complete") is False
-                and op.state.get("phase") == "deploying"):
-            expected = deployment.get("metadata_predecessor_source")
-        if actual["id"] != expected:
-            raise ValueError("operator readback source version differs from retained deployment")
+        self.source_provenance.verify(actual["id"])
         observed = {}
         for item in actual.get("resources", {}).get("bindings", []):
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) or item["name"] in observed:

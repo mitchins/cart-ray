@@ -160,7 +160,7 @@ def deployment_config(raw: str) -> str:
     return raw
 
 
-def verify_vendor(project: Path, lock: dict) -> dict:
+def verify_vendor(project: Path, lock: dict, *, wheelhouse: Path | None = None) -> dict:
     locked = {p["name"]: p for p in lock["package"]}
     actual = tomllib.loads((project / "pylock.toml").read_text())["packages"]
     versions = {p["name"]: p["version"] for p in actual}
@@ -177,8 +177,14 @@ def verify_vendor(project: Path, lock: dict) -> dict:
         metadata = list(vendor.glob(f"{name.replace('-', '_')}-*.dist-info"))
         if len(metadata) != 1 or PathDistribution(metadata[0]).version != version:
             raise RuntimeError(f"vendored package metadata missing: {name}")
-        with urllib.request.urlopen(wheel["url"], timeout=30) as response:
-            raw = response.read()
+        if wheelhouse is None:
+            with urllib.request.urlopen(wheel["url"], timeout=30) as response:
+                raw = response.read()
+        else:
+            cached = wheelhouse / (wanted + '.whl')
+            if cached.is_symlink() or not cached.is_file() or cached.stat().st_size > 20_000_000:
+                raise ValueError('missing or unsafe locked offline wheel')
+            raw = cached.read_bytes()
         if hashlib.sha256(raw).hexdigest() != wanted:
             raise RuntimeError(f"locked wheel hash mismatch: {name}")
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -438,6 +444,8 @@ def main() -> None:
     parser.add_argument("--merchant-input", type=Path, help="operator-owned test catalogue bundle")
     parser.add_argument("--wrangler-config", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--offline", action="store_true", help="require prepared offline uv/npm caches")
+    parser.add_argument("--locked-wheelhouse", type=Path, help="read-only <uv.lock SHA256>.whl files")
     parser.add_argument("--verify-output", type=Path)
     parser.add_argument("--expected-bundle-sha256")
     parser.add_argument("--expected-config-sha256")
@@ -446,6 +454,8 @@ def main() -> None:
     parser.add_argument("--expected-source-commit")
     parser.add_argument("--control-plane-token-file", type=Path)
     args = parser.parse_args()
+    if args.offline and args.locked_wheelhouse is None:
+        parser.error("offline build requires --locked-wheelhouse")
     if args.attest_output:
         if (
             not args.expected_source_commit
@@ -489,12 +499,17 @@ def main() -> None:
     config_raw = normalized_config(input_config)
     config = checked_config(config_raw)
     env = os.environ.copy()
+    if args.offline:
+        env.update(UV_OFFLINE="true", NPM_CONFIG_OFFLINE="true", npm_config_offline="true")
     env["CARTRAY_CATALOGUE_PROFILE"] = "merchant-stripe-test" if args.merchant_input else "acorn-stripe-test"
     with tempfile.TemporaryDirectory(prefix="acorn-commerce-clean-") as tmp:
         project = Path(tmp)
         archive = subprocess.check_output(["git", "archive", commit], cwd=ROOT)
         with tarfile.open(fileobj=io.BytesIO(archive)) as src:
             src.extractall(project, filter="data")
+        # The outer proof entry loads pinned source, but compiler subprocesses
+        # must import this archive and its sealed merchant-input snapshot.
+        env['PYTHONPATH'] = str(project / 'src')
         if args.merchant_input:
             private = project / "merchant-input"
             input_digest = snapshot_merchant_inputs(args.merchant_input, private, lock_bytes)
@@ -532,7 +547,8 @@ def main() -> None:
             env,
         )
         repaired_vendor = repair_missing_pywrangler_vendor(project, env)
-        versions = verify_vendor(project, lock)
+        versions = (verify_vendor(project, lock, wheelhouse=args.locked_wheelhouse)
+                    if args.locked_wheelhouse is not None else verify_vendor(project, lock))
         source = project / "src/cartray"
         vendor = project / "python_modules/cartray"
         source_files = {p.relative_to(source) for p in source.rglob("*.py")}

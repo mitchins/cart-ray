@@ -189,6 +189,14 @@ class API:
             raise CloudError(f"{name}: traffic split is incompatible with verified installation")
         return self.request(f"workers/scripts/{name}/versions/{current['versions'][0]['version_id']}")
 
+    def source_version_content(self, name, version):
+        """Read one immutable version; provider bytes are data, never executed."""
+        from uuid import UUID
+
+        if str(UUID(version)) != version:
+            raise ValueError("a full immutable source version UUID is required")
+        return self.request(f"workers/workers/{name}/versions/{version}?include=modules")
+
 
 def stripe(key, path, form=None, idempotency=None):
     if not key.startswith(("sk_test_", "rk_test_")):
