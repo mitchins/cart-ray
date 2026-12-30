@@ -847,10 +847,10 @@ class Installation(PostPurchaseOperator):
         from cartray.operator_metadata import statement, validate_rows
 
         arguments = {} if arguments is None else arguments
-        sql, params = statement(operation, arguments, merchant=self.config.get("store_key", "acorn-store"),
-                                installation=self.config["namespace"])
         if self.metadata_readback is not None:
             return self.metadata_readback.read(operation, arguments)
+        sql, params = statement(operation, arguments, merchant=self.config.get("store_key", "acorn-store"),
+                                installation=self.config["namespace"])
         return validate_rows(self.api.query(self.db("commerce"), sql, params), operation)
 
     def check_schema(self):
