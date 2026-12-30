@@ -139,9 +139,10 @@ def batch_remote(remote, request, monkeypatch):
     return remote
 
 
-def test_subject_batch_93_subjects_preserves_visibility_but_batches_identity_gets(batch_remote):
+def test_subject_batch_93_subjects_preserves_visibility_but_batches_identity_gets(batch_remote, monkeypatch):
     from cloud import API
 
+    monkeypatch.setattr('metadata_readback.monotonic', lambda: 100.0)
     remote = batch_remote
     subjects = [(f'batch-{i}', f'/products/batch-{i}/', f'Batch {i}') for i in range(93)]
     remote.op.config['subject_details'] = subjects
@@ -172,7 +173,7 @@ def test_subject_batch_93_subjects_preserves_visibility_but_batches_identity_get
     provider.version = lambda name: API.version(provider, name)
     remote.events.clear()
     remote.op.verify_existing_review_subjects()
-    assert sum(event[0] == 'api-get' for event in remote.events) == 6 + 2 * 279
+    assert sum(event[0] == 'api-get' for event in remote.events) == 6 + 279
     reads = [event for event in remote.events if event[0] == 'private']
     assert len(reads) == 279
     assert {event[3]['operation'] for event in reads} == {'review-subject', 'review-name', 'review-counter'}
@@ -232,7 +233,7 @@ def test_batch_rejects_nested_use_and_ordinary_reads_remain_bracketed(remote):
     assert sum(event[0] == 'version' for event in remote.events) == 2
 
 
-@pytest.mark.parametrize('public_observation', [3, 4])
+@pytest.mark.parametrize('public_observation', [2, 3])
 def test_transient_public_visibility_with_private_batch_boundaries_still_rejects(batch_remote, monkeypatch,
                                                                               public_observation):
     remote = batch_remote
@@ -248,8 +249,84 @@ def test_transient_public_visibility_with_private_batch_boundaries_still_rejects
         remote.op.verify_existing_review_subjects()
         effects.append('deployment may proceed')
     assert not effects
-    assert len([event for event in remote.events if event[0] == 'private']) == 1
+    assert len([event for event in remote.events if event[0] == 'private']) == public_observation - 1
     assert remote.op.metadata_readback._batch_version is None
+    assert remote.op.metadata_readback._batch_visibility_at is None
+
+
+@pytest.mark.parametrize('gap', [1.01, -0.01])
+def test_idle_or_invalid_boundary_is_rechecked_before_next_read(batch_remote, monkeypatch, gap):
+    remote = batch_remote
+    clock = [100.0]
+    monkeypatch.setattr('metadata_readback.monotonic', lambda: clock[0])
+    reads = []
+    private = remote.op.private
+
+    def observed(*args):
+        reads.append(args)
+        return private(*args)
+
+    monkeypatch.setattr(remote.op, 'private', observed)
+    with pytest.raises(ValueError, match='remain private'):
+        with remote.op.metadata_readback.batch():
+            remote.op.read_operator_metadata('migration-namespaces')
+            clock[0] += gap
+            monkeypatch.setattr(remote.op, 'worker_visibility_errors', lambda _role: ['source is public'])
+            remote.op.read_operator_metadata('migration-namespaces')
+    assert len(reads) == 1
+    assert remote.op.metadata_readback._batch_version is None
+    assert remote.op.metadata_readback._batch_visibility_at is None
+
+
+def test_visibility_rate_limit_stops_before_further_reads_without_retry(batch_remote, monkeypatch):
+    from cloud import CloudError
+
+    remote = batch_remote
+    observations = []
+
+    def visibility(_role):
+        observations.append('GET')
+        if len(observations) == 2:
+            raise CloudError('HTTP 429')
+        return []
+
+    monkeypatch.setattr(remote.op, 'worker_visibility_errors', visibility)
+    effects = []
+    with pytest.raises(CloudError, match='429'):
+        remote.op.verify_existing_review_subjects()
+        effects.append('deployment may proceed')
+    assert not effects
+    assert len([event for event in remote.events if event[0] == 'private']) == 1
+    assert observations == ['GET', 'GET', 'GET']  # Entry, failed boundary, mandatory closing check; no retry.
+    assert remote.op.metadata_readback._batch_version is None
+    assert remote.op.metadata_readback._batch_visibility_at is None
+
+
+def test_vault_delay_cannot_dispatch_using_an_expired_boundary(batch_remote, monkeypatch):
+    remote = batch_remote
+    clock = [100.0]
+    monkeypatch.setattr('metadata_readback.monotonic', lambda: clock[0])
+    vault = remote.op.vault
+    reads = []
+    private = remote.op.private
+
+    def delayed_vault():
+        clock[0] += 1.01
+        return vault()
+
+    def observed(*args):
+        reads.append(args)
+        return private(*args)
+
+    monkeypatch.setattr(remote.op, 'vault', delayed_vault)
+    monkeypatch.setattr(remote.op, 'private', observed)
+    monkeypatch.setattr(remote.op, 'worker_visibility_errors',
+                        lambda _role: ['source is public'] if clock[0] > 100.0 else [])
+    with pytest.raises(ValueError, match='remain private'):
+        remote.op.verify_existing_review_subjects()
+    assert not reads
+    assert remote.op.metadata_readback._batch_version is None
+    assert remote.op.metadata_readback._batch_visibility_at is None
 
 
 def test_batch_body_and_end_failures_are_both_preserved(remote):

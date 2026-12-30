@@ -27,8 +27,9 @@ visibility and exactly one `DB` D1 binding matching the independently verified
 UUID. Reject duplicates, missing bindings and drift. Check again after readback
 and require the response's `CF_VERSION_METADATA.id` to equal that same active
 version. Read-only subject scans may share full identity checks at batch entry
-and exit while preserving private-visibility checks before and after every
-request. Each response still matches the opening version and scope, with no
+and exit. Successive reads share a post-read/pre-read private-visibility sample,
+with a fresh pre-check after an idle gap over one second and no boundary reuse
+after failure. Each response still matches the opening version and scope, with no
 deployment permitted before successful batch closure. Sampling does not promise
 continuous detection of out-of-band changes. Trust only a reviewed retained predecessor or approved successor; a
 Worker response cannot enroll a version or database.

@@ -53,7 +53,11 @@ source-context fields, proof semantics, DB scope and live provenance stay intact
 - Existing format/operation/rows/version/store/installation validation remains
   unchanged. Ordinary reads check Source provenance, DB/auth bindings and private
   visibility before AND after the request. Subject scans check full live identity
-  at both batch boundaries and private visibility before AND after every request.
+  at both batch boundaries. A successful post-read private-visibility sample is
+  also the pre-boundary for the next successive read, avoiding duplicate queries.
+  The opening full check covers the first read. An idle gap over one second (or
+  an invalid clock interval) requires a fresh pre-check. Failed reads cannot
+  leave a reusable boundary. Ordinary reads retain their separate before/after checks.
   Every response must match the opening immutable version and fixed scope; no
   deployment may proceed until the closing full check succeeds. These are sampled
   checks, not continuous attestation of out-of-band changes. SQL and unknown scope arguments fail
