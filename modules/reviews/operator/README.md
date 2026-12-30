@@ -113,6 +113,21 @@ versions and rating/count values are preserved. Without the flag, normal seeding
 unchanged. With Reviews disabled the option is a no-op. It does not bypass schema,
 ledger, retained-build or deployment checks and does not authorize deployment.
 
+An existing private consolidated UAT source Worker can provide the fixed metadata
+read operations after its endpoint-capable release is installed through existing
+operator access. Select it with global `--operator-identity-evidence FILE` and
+`--operator-identity-sha256 HEX64`, with the digest pinned in trusted executor
+configuration, not staff input. The evidence must be captured independently by
+existing operator OAuth access. The DB name is pinned at bootstrap; live source
+control-plane reads independently verify the immutable DB UUID, private visibility
+and retained active version before and after every operation. This is an explicit
+change from a fresh D1-name lookup per call, not a constant Worker attestation.
+The transport accepts only named SELECT operations and reuses existing source
+service access and its protected post-purchase token. It cannot migrate, seed or
+export customer/delivery receipts; deploy requires verify-existing mode. Missing
+authentication/endpoint or identity drift fails closed without a D1 fallback.
+See [fixed readback details](../../../docs/fixed-operator-metadata-readback-proposal.md).
+
 `review_requests` accepts `timing` (`off`, `receipt`, `followup`, `both`), `selection`
 (`all`, `priority`), `delay_days` and an ordered `priorities` list. Defaults encourage
 Reviews with the receipt and the highest-priority outstanding product. New checkouts

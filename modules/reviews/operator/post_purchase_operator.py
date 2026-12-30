@@ -5,7 +5,6 @@ import hashlib
 import json
 import re
 import secrets
-import sys
 import time
 from pathlib import Path
 
@@ -94,19 +93,14 @@ class PostPurchaseOperator:
             raise ValueError("finish post-purchase-disable before changing the commerce release")
 
     def post_purchase_fence(self):
-        # Import lazily: the standalone initializer itself imports Installation.
-        root = str(Path(__file__).resolve().parents[3])
-        if root not in sys.path:
-            sys.path.insert(0, root)
-        from scripts.post_purchase_installation import classify, statements
+        from cartray.operator_metadata import classify_fence
 
         merchant = self.config["store_key"]
-        query, = statements(merchant)
-        rows = self.api.query(self.db("commerce"), query["sql"], query["params"])
+        rows = self.read_operator_metadata("post-purchase-fence")
         if len(rows) != 1:
             raise ValueError("post-purchase fence status is unavailable")
         status, = rows
-        classification = classify(status, merchant)
+        classification = classify_fence(status, merchant)
         watermark = self.state.get("post_purchase_watermark")
         if watermark is not None and (classification != "retained" or status["activation_watermark"] != watermark):
             raise ValueError("post-purchase activation watermark differs from the retained fence")
