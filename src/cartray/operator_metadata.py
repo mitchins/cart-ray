@@ -62,7 +62,7 @@ def statement(operation, arguments, *, merchant, installation):
         raise ValueError("invalid metadata arguments")
     if "subject_id" in arguments:
         value = arguments["subject_id"]
-        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value):
+        if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9-]{1,128}", value):
             raise ValueError("invalid metadata subject")
     if "canonical_path" in arguments:
         value = arguments["canonical_path"]
