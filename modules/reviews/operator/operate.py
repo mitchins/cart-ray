@@ -1475,7 +1475,7 @@ class Installation(PostPurchaseOperator):
         }
         return self.api.upload(self.name(role), self.artifact_modules(role, build), metadata)
 
-    def deploy(self, *, verify_existing_review_subjects=False):
+    def deploy(self, *, verify_existing_review_subjects=False, before_complete=None):
         if self.state.get("deployment", {}).get("metadata_source_publish_pending"):
             raise ValueError("source publish outcome requires operator reconciliation before deployment")
         if self.metadata_readback is not None and not verify_existing_review_subjects:
@@ -1568,6 +1568,9 @@ class Installation(PostPurchaseOperator):
                 errors = self.post_purchase_visibility_errors(role)
                 if errors:
                     raise ValueError("; ".join(errors))
+        if before_complete is not None:
+            before_complete()
+        if self.has_post_purchase:
             self.record_post_purchase_off(build)
         else:
             release = {**build, "versions": dict(progress["versions"]), "record_revision": 0, "sending": False}

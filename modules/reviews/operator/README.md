@@ -487,3 +487,24 @@ label, so retained merchant review HTML does not need hand editing for store cho
 The generated gateway must include the static GET/HEAD `/reviews/` pass-through. The host
 owns that page's content and deployment. Obtain approved deployment separately; the commands
 above describe the supported process rather than authorising changes to any retained UAT.
+
+### Read-confirmed finalization of an external-storefront deployment
+
+An interrupted deployment with all three recorded Worker versions already published
+may be finalized with `reconcile_published.reconcile_published_deployment`. This is
+an operator integration API, not permission to retry an uncertain deployment.
+Its caller must hold the existing installation lock and supply independently
+retained release, canonical build digest and exact Worker-version pins.
+
+The helper permits only fixed-Worker provider GETs. Existing private visibility
+and cron settings are read-confirmed; differing settings, uploads, version switches
+and other mutations are rejected. Successor provenance and the disabled delivery
+contract remain mandatory. Final checks precede completion persistence, and a
+completed replay rechecks the same remote state. A failed check leaves the operation
+held; it does not authorize new resources, sending, or a replacement publication.
+
+Qualified successor operator tools may inspect the original retained runtime build.
+Record both revisions separately: do not rewrite the original runtime source,
+publication approval or merchant-input identity to match the tools checkout.
+External storefront publication and restored TEST sending remain separate steps
+after independent verification. This does not demonstrate rollback of D1 data.
