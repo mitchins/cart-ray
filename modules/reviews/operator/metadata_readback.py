@@ -5,7 +5,11 @@ import json
 import os
 import re
 import stat
+from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
+
+from operator_https_readback import read_https, validate_origin
 
 from cartray.operator_metadata import statement, validate_rows
 from cartray.source_provenance import SourceProvenance
@@ -60,11 +64,32 @@ def load_identity(path, expected_sha256):
 
 
 class MetadataReadback:
-    def __init__(self, installation, path, expected_sha256, source_context=None):
+    BOUNDARY_MAX_AGE = 1.0
+
+    def __init__(self, installation, path, expected_sha256, source_context=None, readback_origin=None):
         self.installation = installation
+        self.readback_origin = validate_origin(readback_origin) if readback_origin is not None else None
         self.identity = load_identity(path, expected_sha256)
         self.check_scope()
         self.source_provenance = SourceProvenance(installation.api, self.identity, source_context)
+        self._batch_version = None
+        self._batch_visibility_at = None
+
+    @contextmanager
+    def batch(self):
+        """Validate one read-only observation group before its caller can proceed."""
+        if self._batch_version is not None:
+            raise ValueError("operator metadata read batches cannot be nested")
+        version = self.live_identity()
+        self._batch_version = version
+        self._batch_visibility_at = monotonic()
+        try:
+            yield
+        finally:
+            self._batch_version = None
+            self._batch_visibility_at = None
+            if self.live_identity() != version:
+                raise ValueError("operator readback source changed during observation")
 
     def check_scope(self):
         op, identity = self.installation, self.identity
@@ -72,6 +97,7 @@ class MetadataReadback:
                 or identity["account_id"] != op.config["account_id"]
                 or identity["source_worker"] != op.name("source")
                 or identity["database"] != {"uuid": op.db("commerce"), "name": op.name("commerce")}
+                or (self.readback_origin is not None and op.config.get('storefront_origin') != self.readback_origin)
                 or op.config.get("source_mode", "public") != "private" or not op.has_post_purchase
                 or not op.config["reviews_enabled"] or not op.consolidated):
             raise ValueError("operator readback requires the independently pinned private consolidated UAT scope")
@@ -102,9 +128,12 @@ class MetadataReadback:
                                ("CARTRAY_SOURCE_API_PATH", op.config["source_api_path"])):
             if observed.get(name, {}).get("type") != "plain_text" or observed[name].get("text") != expected:
                 raise ValueError("operator readback live installation scope differs")
-        if op.worker_visibility_errors("source"):
-            raise ValueError("operator readback source must remain private")
+        self.private_visibility()
         return actual["id"]
+
+    def private_visibility(self):
+        if self.installation.worker_visibility_errors("source"):
+            raise ValueError("operator readback source must remain private")
 
     def assert_resource(self, resource):
         if resource != {"id": self.identity["database"]["uuid"], "name": self.identity["database"]["name"]}:
@@ -112,11 +141,22 @@ class MetadataReadback:
         self.live_identity()
 
     def read(self, operation, arguments):
+        previous_boundary = self._batch_visibility_at
+        if self._batch_version is not None:
+            self._batch_visibility_at = None
         op = self.installation
         statement(operation, arguments, merchant=op.config["store_key"], installation=op.config["namespace"])
-        version = self.live_identity()
-        result = op.private("SOURCE", PATH, {"operation": operation, "arguments": arguments},
-                            op.vault()["post_purchase_token"])
+        self.check_scope()
+        version = self._batch_version if self._batch_version is not None else self.live_identity()
+        payload = {"operation": operation, "arguments": arguments}
+        token = op.vault()["post_purchase_token"]
+        if self._batch_version is not None and (previous_boundary is None
+                or not 0 <= monotonic() - previous_boundary <= self.BOUNDARY_MAX_AGE):
+            self.private_visibility()
+        if self.readback_origin is None:
+            result = op.private("SOURCE", PATH, payload, token)
+        else:
+            result = read_https(self.readback_origin, payload, token)
         if (not isinstance(result, dict)
                 or set(result) != {"format", "operation", "rows", "version_id", "store_key", "installation_id"}
                 or type(result["format"]) is not int or result["format"] != 1
@@ -125,6 +165,11 @@ class MetadataReadback:
                 or result["installation_id"] != op.config["namespace"]):
             raise ValueError("operator metadata response identity differs")
         rows = validate_rows(result["rows"], operation)
-        if self.live_identity() != version:
-            raise ValueError("operator readback source changed during observation")
+        if self._batch_version is None:
+            if self.live_identity() != version:
+                raise ValueError("operator readback source changed during observation")
+        else:
+            self.private_visibility()
+            # This completed check also brackets the next immediately successive read.
+            self._batch_visibility_at = monotonic()
         return rows

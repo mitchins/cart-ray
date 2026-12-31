@@ -119,8 +119,14 @@ operator access. Select it with global `--operator-identity-evidence FILE` and
 `--operator-identity-sha256 HEX64`, with the digest pinned in trusted executor
 configuration, not staff input. The evidence must be captured independently by
 existing operator OAuth access. The DB name is pinned at bootstrap; live source
-control-plane reads independently verify the immutable DB UUID, private visibility
-and retained active version before and after every operation. This is an explicit
+control-plane reads independently verify the immutable DB UUID and retained active
+version before and after ordinary operations. Read-only subject scans instead
+bracket the batch with those full checks; every response must match the pinned
+version and scope. Adjacent reads share one private-visibility boundary: opening
+identity, each successful post-read check, and closing identity. A boundary older
+than one second is refreshed before another read; failures invalidate it. A failed
+closing check blocks deployment. These sampled observations do
+not guarantee detection of every transient out-of-band change. This is an explicit
 change from a fresh D1-name lookup per call, not a constant Worker attestation.
 The transport accepts only named SELECT operations and reuses existing source
 service access and its protected post-purchase token. It cannot migrate, seed or
@@ -481,3 +487,31 @@ label, so retained merchant review HTML does not need hand editing for store cho
 The generated gateway must include the static GET/HEAD `/reviews/` pass-through. The host
 owns that page's content and deployment. Obtain approved deployment separately; the commands
 above describe the supported process rather than authorising changes to any retained UAT.
+
+### Read-confirmed finalization of an external-storefront deployment
+
+An interrupted deployment with all three recorded Worker versions already published
+may be finalized with `reconcile_published.reconcile_published_deployment`. This is
+an operator integration API, not permission to retry an uncertain deployment.
+Its caller must hold the existing installation lock, use a clean, qualified tools
+checkout and supply independently retained release, canonical build digest and
+exact Worker-version pins. Explicit `merchant_inputs` and an external storefront
+are required. The original build commit must be available locally. Operator-only
+changes are allowed, but tracked `src` and `modules/reviews/gateway` inputs must
+match that commit because local storefront generation uses them.
+
+The Cloudflare guard forwards only fixed-Worker GETs. `control_plane_gets` counts
+only those requests, not HTTPS metadata reads or the SDK's separate, required
+Stripe TEST account GET (`provider_ready`) during deployment. Existing private visibility
+and cron settings are read-confirmed; differing settings, uploads, version switches
+and other mutations are rejected. Successor provenance and the disabled delivery
+contract remain mandatory. Final checks precede completion persistence, and a
+completed replay verifies existing review subjects once instead of the two scans
+performed during deployment. A failed check leaves the operation
+held; it does not authorize new resources, sending, or a replacement publication.
+
+Qualified successor operator tools may inspect the original retained runtime build.
+Record both revisions separately: do not rewrite the original runtime source,
+publication approval or merchant-input identity to match the tools checkout.
+External storefront publication and restored TEST sending remain separate steps
+after independent verification. This does not demonstrate rollback of D1 data.
