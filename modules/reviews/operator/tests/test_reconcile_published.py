@@ -1,6 +1,8 @@
 """Positive provider readback can finalize known deployments, never publish again."""
 import copy
 import json
+import shutil
+import subprocess
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,8 +22,34 @@ VERSIONS = {role: f'{index:08d}-1111-4111-8111-111111111111'
             for index, role in enumerate(sorted(ROLES), 1)}
 
 
+def git(root, *args):
+    return subprocess.check_output(
+        ['/usr/bin/git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+         '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', *args],
+        cwd=root, text=True, timeout=15,
+    ).strip()
+
+
+@pytest.fixture(scope='module')
+def runtime_repo(tmp_path_factory):
+    root = tmp_path_factory.mktemp('runtime')
+    git(root, 'init', '-q')
+    for relative in ('src/cartray/store.py', 'modules/reviews/gateway/worker.mjs'):
+        path = root / relative
+        path.parent.mkdir(parents=True)
+        path.write_text('original runtime\n')
+    git(root, 'add', '.')
+    git(root, 'commit', '-qm', 'original runtime')
+    return root, git(root, 'rev-parse', 'HEAD')
+
+
 @pytest.fixture
-def case(tmp_path, monkeypatch):
+def case(tmp_path, monkeypatch, runtime_repo):
+    root, commit = runtime_repo
+    monkeypatch.setattr('reconcile_published.ROOT', root)
+    release = commit + '-' + 'b' * 64
+    lock = tmp_path / 'preflight.json'
+    lock.write_bytes(b'{}')
     names = {role: 'fixed-' + role for role in ROLES}
     calls = []
     visibility = {'enabled': False, 'previews_enabled': False}
@@ -44,20 +72,22 @@ def case(tmp_path, monkeypatch):
         pytest.fail('unexpected provider path')
 
     monkeypatch.setattr(API, 'request', request)
-    build = {'commit': COMMIT, 'release_id': RELEASE, 'merchant_inputs_sha256': 'c' * 64, 'schema': {},
+    build = {'commit': commit, 'release_id': release, 'merchant_inputs_sha256': 'c' * 64, 'schema': {},
+             'merchant_lock_sha256': digest(lock.read_bytes()),
              'suppression_key_fingerprint': 'f' * 64}
-    directory = tmp_path / 'releases' / RELEASE
+    directory = tmp_path / 'releases' / release
     directory.mkdir(parents=True)
     (directory / 'build.json').write_text(json.dumps(build))
     op = SimpleNamespace(directory=tmp_path, roles=ROLES,
         api=API('d' * 32, 'private-test-token'), name=lambda role: names[role],
-        state={'build': RELEASE, 'post_purchase_modes': copy.deepcopy(OFF), 'migration_ledgers': {}, 'releases': [],
+        state={'build': release, 'post_purchase_modes': copy.deepcopy(OFF), 'migration_ledgers': {}, 'releases': [],
                'suppression_pinned': True, 'secret_fingerprints': {'recipient_hash': 'f' * 64},
-               'deployment': {'commit': COMMIT, 'release_id': RELEASE,
+               'deployment': {'commit': commit, 'release_id': release,
                               'versions': dict(VERSIONS), 'complete': False}},
-        config={'merchant_inputs_sha256': 'c' * 64, 'storefront_origin': 'https://shop.example.test'})
+        config={'merchant_inputs': str(tmp_path / 'merchant'), 'preflight_lock': str(lock),
+                'merchant_inputs_sha256': 'c' * 64, 'storefront_origin': 'https://shop.example.test'})
     op.metadata_readback = SimpleNamespace(readback_origin='https://shop.example.test',
-        source_provenance=SimpleNamespace(api=op.api, verify=Mock(), proof={'native_source': COMMIT,
+        source_provenance=SimpleNamespace(api=op.api, verify=Mock(), proof={'native_source': commit,
                                                           'merchant_inputs_sha256': 'c' * 64}),
         live_identity=lambda: VERSIONS['source'])
     op.check_post_purchase_version = lambda role, mode, actual, expected: (
@@ -77,8 +107,44 @@ def case(tmp_path, monkeypatch):
     op.deploy = Mock(wraps=MethodType(operations.Installation.deploy, op))
     op.save()
     return SimpleNamespace(op=op, calls=calls, visibility=visibility, schedules=schedules,
-        kwargs={'expected_release_id': RELEASE,
+        kwargs={'expected_release_id': release,
         'expected_build_sha256': digest(canonical(build)), 'expected_versions': dict(VERSIONS)})
+
+
+@pytest.mark.parametrize('change', ['operator', 'gateway', 'core', 'missing-commit'])
+def test_tools_checkout_must_preserve_original_runtime(case, runtime_repo, tmp_path, monkeypatch, change):
+    root = tmp_path / 'tools'
+    if change == 'missing-commit':
+        root.mkdir()
+        git(root, 'init', '-q')
+    else:
+        shutil.copytree(runtime_repo[0], root)
+        relative = {'operator': 'modules/reviews/operator/operate.py', 'core': 'src/cartray/store.py',
+                    'gateway': 'modules/reviews/gateway/worker.mjs'}[change]
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('changed\n')
+        git(root, 'add', '.')
+        git(root, 'commit', '-qm', change)
+    monkeypatch.setattr('reconcile_published.ROOT', root)
+    if change == 'operator':
+        reconcile_published_deployment(case.op, **case.kwargs)
+        case.op.deploy.assert_called_once()
+        return
+    before = case.op.state_path.read_bytes()
+    with pytest.raises(ValueError, match='retained runtime inputs'):
+        reconcile_published_deployment(case.op, **case.kwargs)
+    assert not case.calls and case.op.state_path.read_bytes() == before
+    case.op.deploy.assert_not_called()
+
+
+@pytest.mark.parametrize('key', ['merchant_inputs', 'storefront_origin'])
+def test_reference_or_nonexternal_build_cannot_start_recovery(case, key):
+    del case.op.config[key]
+    with pytest.raises(ValueError, match='checkpoint'):
+        reconcile_published_deployment(case.op, **case.kwargs)
+    assert not case.calls
+    case.op.deploy.assert_not_called()
 
 
 def test_installation_callback_exception_leaves_inventory_incomplete(tmp_path, monkeypatch):
@@ -123,16 +189,20 @@ def test_known_deployment_finalizes_using_only_provider_gets_and_replays_readonl
     assert json.loads(case.op.state_path.read_bytes())['deployment']['complete'] is True
     case.op.metadata_readback.source_provenance.verify.assert_called_with(
         VERSIONS['source'], mode='disabled', successor=True)
+    assert case.op.verify_existing_review_subjects.call_count == 2
+    case.op.provider_ready.assert_called_once()
+    assert result['control_plane_gets'] == len(case.calls)
     again = reconcile_published_deployment(case.op, **case.kwargs)
     assert again['native'] == result['native'] and again['read_confirmed_actions'] == []
     case.op.deploy.assert_called_once()
-    assert case.op.verify_existing_review_subjects.call_count == 2
+    assert case.op.verify_existing_review_subjects.call_count == 3
     case.op.vault.assert_called_with(create=False)
     case.op.pin_suppression.assert_called_with(allow_create=False)
 
 
 @pytest.mark.parametrize('drift', ['verify_merchant_inputs', 'check_schema', 'vault', 'check_post_purchase_release',
-                                   'pin_suppression', 'unpinned', 'recipient', *sorted(ROLES)])
+                                   'pin_suppression', 'verify_existing_review_subjects', 'unpinned', 'recipient',
+                                   *sorted(ROLES)])
 def test_completed_replay_requalifies_without_writes_or_redeploy(case, drift):
     op = case.op
     reconcile_published_deployment(op, **case.kwargs)

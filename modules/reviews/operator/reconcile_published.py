@@ -1,19 +1,23 @@
 """Finish an already-published external-storefront deployment without provider writes."""
 import json
+import os
 import re
+import subprocess
+from pathlib import Path
 from time import monotonic
 
 from cloud import API, CloudError
 
 from cartray.source_provenance import canonical, digest, unique_keys
 
+ROOT = Path(__file__).resolve().parents[3]
 ROLES = {'source', 'reviews', 'post-purchase'}
 OFF = {'source': 'disabled', 'post-purchase': 'disabled'}
 SOURCE_CRONS = ['* * * * *', '0 * * * *']
 
 
 class ReadConfirmedAPI(API):
-    """Only GETs reach the provider; apparent writes require exact existing state."""
+    """Guard Cloudflare only: forward fixed-Worker GETs and read-confirm known settings."""
 
     def __init__(self, account, token, names):
         super().__init__(account, token)
@@ -73,8 +77,28 @@ class ReadConfirmedAPI(API):
         raise ValueError('reconciliation cannot publish Worker versions')
 
 
+def check_runtime_inputs(commit):
+    """Storefront generation reads gateway and core code from the qualified tools checkout."""
+    if not isinstance(commit, str) or not re.fullmatch(r'[a-f0-9]{40}', commit):
+        raise ValueError('invalid retained runtime commit')
+    try:
+        subprocess.run(
+            ['/usr/bin/git', '-c', f'safe.directory={ROOT}', '-c', 'core.fsmonitor=false',
+             '--no-replace-objects', 'diff', '--quiet', '--no-ext-diff', '--no-textconv',
+             commit + '^{commit}', '--', 'src', 'modules/reviews/gateway'],
+            cwd=ROOT, env={**os.environ, 'GIT_NO_LAZY_FETCH': '1', 'GIT_OPTIONAL_LOCKS': '0'},
+            check=True, timeout=30, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError('retained runtime inputs differ or cannot be verified') from error
+
+
 def reconcile_published_deployment(op, *, expected_release_id, expected_build_sha256, expected_versions):
-    """Caller holds the installation lock and supplies independently retained pins."""
+    """Caller holds the installation lock, qualifies a clean tools tree and supplies retained pins.
+
+    control_plane_gets counts only Cloudflare Worker GETs. The SDK's required Stripe
+    test-account GET during deployment is independent of this guard and counter.
+    """
     if (not re.fullmatch(r'[a-f0-9]{40}(?:-[a-f0-9]{64})?', expected_release_id)
             or not re.fullmatch(r'[a-f0-9]{64}', expected_build_sha256)):
         raise ValueError('invalid retained deployment identity')
@@ -88,7 +112,8 @@ def reconcile_published_deployment(op, *, expected_release_id, expected_build_sh
             or progress.get('metadata_source_publish_pending') or op.state.get('post_purchase_transition')
             or op.state.get('post_purchase_modes') != OFF
             or op.state.get('suppression_pinned') is not True
-            or not op.config.get('storefront_origin') or metadata is None or metadata.readback_origin is None):
+            or not op.config.get('merchant_inputs') or not op.config.get('storefront_origin')
+            or metadata is None or metadata.readback_origin is None):
         raise ValueError('deployment does not have a fully known published checkpoint')
     build_path = op.directory / 'releases' / expected_release_id / 'build.json'
     if build_path.is_symlink() or build_path.stat().st_size > 2 * 1024 * 1024:
@@ -101,6 +126,7 @@ def reconcile_published_deployment(op, *, expected_release_id, expected_build_sh
             or build.get('merchant_inputs_sha256') != proof['merchant_inputs_sha256']
             or build.get('merchant_inputs_sha256') != op.config.get('merchant_inputs_sha256')):
         raise ValueError('retained build differs from the independent publication proof')
+    check_runtime_inputs(build['commit'])
     original_api, original_provenance_api = op.api, metadata.source_provenance.api
     guarded = ReadConfirmedAPI(op.api.account, op.api.token, {role: op.name(role) for role in ROLES})
 
@@ -135,6 +161,7 @@ def reconcile_published_deployment(op, *, expected_release_id, expected_build_sh
             op.artifact_modules(role, build)
         op.pin_suppression(allow_create=False)
         if progress.get('complete') is True:
+            op.verify_existing_review_subjects()
             result = {'commit': build['commit'], 'versions': dict(expected_versions), 'activated': False}
         else:
             result = op.deploy(verify_existing_review_subjects=True, before_complete=before_complete)

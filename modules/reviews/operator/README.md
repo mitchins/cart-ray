@@ -488,14 +488,21 @@ above describe the supported process rather than authorising changes to any reta
 An interrupted deployment with all three recorded Worker versions already published
 may be finalized with `reconcile_published.reconcile_published_deployment`. This is
 an operator integration API, not permission to retry an uncertain deployment.
-Its caller must hold the existing installation lock and supply independently
-retained release, canonical build digest and exact Worker-version pins.
+Its caller must hold the existing installation lock, use a clean, qualified tools
+checkout and supply independently retained release, canonical build digest and
+exact Worker-version pins. Explicit `merchant_inputs` and an external storefront
+are required. The original build commit must be available locally. Operator-only
+changes are allowed, but tracked `src` and `modules/reviews/gateway` inputs must
+match that commit because local storefront generation uses them.
 
-The helper permits only fixed-Worker provider GETs. Existing private visibility
+The Cloudflare guard forwards only fixed-Worker GETs. `control_plane_gets` counts
+only those requests, not HTTPS metadata reads or the SDK's separate, required
+Stripe TEST account GET (`provider_ready`) during deployment. Existing private visibility
 and cron settings are read-confirmed; differing settings, uploads, version switches
 and other mutations are rejected. Successor provenance and the disabled delivery
 contract remain mandatory. Final checks precede completion persistence, and a
-completed replay rechecks the same remote state. A failed check leaves the operation
+completed replay verifies existing review subjects once instead of the two scans
+performed during deployment. A failed check leaves the operation
 held; it does not authorize new resources, sending, or a replacement publication.
 
 Qualified successor operator tools may inspect the original retained runtime build.
