@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -318,7 +319,11 @@ def validate_config(config):
 
 class Installation(PostPurchaseOperator):
     def __init__(self, directory, credentials=None, api=None, *, credential_provider=None,
-                 operator_identity_evidence=None, operator_identity_sha256=None, operator_source_context=None):
+                 operator_identity_evidence=None, operator_identity_sha256=None, operator_source_context=None,
+                 operator_readback_origin=None):
+        if operator_readback_origin is not None and (
+                operator_identity_evidence is None or operator_identity_sha256 is None):
+            raise ValueError('HTTPS operator readback requires independent identity evidence and trusted digest')
         self.directory = Path(directory).resolve()
         self.state_path = self.directory / "inventory.json"
         self.vault_path = self.directory / "secrets.json"
@@ -392,7 +397,7 @@ class Installation(PostPurchaseOperator):
                 raise ValueError("operator identity evidence and trusted digest are both required")
             from metadata_readback import MetadataReadback
             self.metadata_readback = MetadataReadback(self, operator_identity_evidence, operator_identity_sha256,
-                                                      operator_source_context)
+                                                      operator_source_context, operator_readback_origin)
         elif operator_source_context is not None:
             raise ValueError("source provenance requires independent database identity evidence")
 
@@ -838,10 +843,10 @@ class Installation(PostPurchaseOperator):
         from cartray.operator_metadata import statement, validate_rows
 
         arguments = {} if arguments is None else arguments
-        sql, params = statement(operation, arguments, merchant=self.config.get("store_key", "acorn-store"),
-                                installation=self.config["namespace"])
         if self.metadata_readback is not None:
             return self.metadata_readback.read(operation, arguments)
+        sql, params = statement(operation, arguments, merchant=self.config.get("store_key", "acorn-store"),
+                                installation=self.config["namespace"])
         return validate_rows(self.api.query(self.db("commerce"), sql, params), operation)
 
     def check_schema(self):
@@ -1453,7 +1458,7 @@ class Installation(PostPurchaseOperator):
         }
         return self.api.upload(self.name(role), self.artifact_modules(role, build), metadata)
 
-    def deploy(self, *, verify_existing_review_subjects=False):
+    def deploy(self, *, verify_existing_review_subjects=False, before_complete=None):
         if self.state.get("deployment", {}).get("metadata_source_publish_pending"):
             raise ValueError("source publish outcome requires operator reconciliation before deployment")
         if self.metadata_readback is not None and not verify_existing_review_subjects:
@@ -1546,6 +1551,9 @@ class Installation(PostPurchaseOperator):
                 errors = self.post_purchase_visibility_errors(role)
                 if errors:
                     raise ValueError("; ".join(errors))
+        if before_complete is not None:
+            before_complete()
+        if self.has_post_purchase:
             self.record_post_purchase_off(build)
         else:
             release = {**build, "versions": dict(progress["versions"]), "record_revision": 0, "sending": False}
@@ -1572,19 +1580,23 @@ class Installation(PostPurchaseOperator):
         return [(subject, "store" if store_subject is not None and subject == store_subject["subject_id"]
                  else "product", path, label) for subject, path, label in subjects]
 
+    def operator_read_batch(self):
+        return self.metadata_readback.batch() if self.metadata_readback is not None else nullcontext()
+
     def verify_existing_review_subjects(self):
         if not self.config["reviews_enabled"]:
             return
         store = self.config.get("store_key", "acorn-store")
-        for subject, kind, path, label in self.configured_review_subjects():
-            rows = self.read_operator_metadata("review-subject", {"subject_id": subject, "canonical_path": path})
-            names = self.read_operator_metadata("review-name", {"subject_id": subject})
-            counters = self.read_operator_metadata("review-counter", {"subject_id": subject})
-            if (rows != [{"store_key": store, "environment": "test", "subject_id": subject,
-                          "kind": kind, "canonical_path": path}]
-                    or names != [{"public_name": label}] or len(counters) != 1):
-                raise ValueError("existing review subject identity, kind, path, name or publication counter "
-                                 "is missing, ambiguous or changed; no automatic repair is performed")
+        with self.operator_read_batch():
+            for subject, kind, path, label in self.configured_review_subjects():
+                rows = self.read_operator_metadata("review-subject", {"subject_id": subject, "canonical_path": path})
+                names = self.read_operator_metadata("review-name", {"subject_id": subject})
+                counters = self.read_operator_metadata("review-counter", {"subject_id": subject})
+                if (rows != [{"store_key": store, "environment": "test", "subject_id": subject,
+                              "kind": kind, "canonical_path": path}]
+                        or names != [{"public_name": label}] or len(counters) != 1):
+                    raise ValueError("existing review subject identity, kind, path, name or publication counter "
+                                     "is missing, ambiguous or changed; no automatic repair is performed")
 
     def seed_subjects(self):
         if not self.config["reviews_enabled"]:
